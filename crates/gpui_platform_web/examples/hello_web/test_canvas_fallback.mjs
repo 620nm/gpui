@@ -243,6 +243,9 @@ try {
         await delay(100);
     }
     await evaluate(`(async () => {
+        const existing = document.createElement("div");
+        existing.id = "gpui-a11y-container-0";
+        document.body.append(existing);
         const fixture = await import("/mirror-test.js");
         await fixture.default();
         window.waitForMirror = async predicate => {
@@ -257,6 +260,23 @@ try {
         window.field = label => document.querySelector('[aria-label="' + label + '"]');
         await waitForMirror(() => field("second"));
     })()`);
+    const checkAccessibleFocus = async label => {
+        const targetId = await evaluate(`(() => {
+            const target = field("${label}");
+            const mirror = document.activeElement;
+            const id = mirror.getAttribute("aria-controls");
+            if (!id || document.querySelectorAll("#" + CSS.escape(id)).length !== 1) return null;
+            const controlled = document.getElementById(id);
+            return controlled?.contains(target) ? target.id : null;
+        })()`);
+        assert.ok(targetId, `The active input should control the subtree containing ${label}`);
+        const { nodes } = await call("Accessibility.getFullAXTree");
+        const focused = nodes.find(node => node.role?.value === "textbox" &&
+            node.properties?.some(property => property.name === "focused" && property.value.value));
+        const descendant = focused?.properties.find(property => property.name === "activedescendant");
+        assert.equal(descendant?.value.relatedNodes?.[0]?.idref, targetId, label);
+    };
+    await checkAccessibleFocus("one");
     // Accessibility clicks move GPUI focus without pointerup or keydown,
     // either of which would independently schedule an IME sync.
     for (const [text, type, sameElement] of [
@@ -277,6 +297,7 @@ try {
             return [mirror.type, mirror.selectionStart, mirror.selectionEnd, blurred];
         })()`);
         assert.deepEqual(state, [type, text.length, text.length, !sameElement], text);
+        await checkAccessibleFocus(text);
     }
     assert.deepEqual(errors, [], "Browser reported errors");
     console.log(`Canvas fallback checks passed. Screenshot and browser log: ${output}`);
