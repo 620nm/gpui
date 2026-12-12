@@ -380,7 +380,8 @@ impl AppleTextSystemState {
         }
         self.memory_source = MemSource::from_fonts(kept_handles.into_iter())?;
 
-        self.added_faces.retain(|face| !removed_families.contains(&face.family));
+        self.added_faces
+            .retain(|face| !removed_families.contains(&face.family));
         let mut removed_font_ids = self
             .postscript_names_by_font_id
             .iter()
@@ -390,7 +391,10 @@ impl AppleTextSystemState {
         // A primary CTFont can retain the removed descriptors in its cascade list.
         for (key, font_ids) in &self.font_ids_by_font_key {
             if key.font_fallbacks.as_ref().is_some_and(|fallbacks| {
-                fallbacks.fallback_list().iter().any(|family| removed_families.contains(family))
+                fallbacks
+                    .fallback_list()
+                    .iter()
+                    .any(|family| removed_families.contains(family))
             }) {
                 removed_font_ids.extend(font_ids.iter().copied());
             }
