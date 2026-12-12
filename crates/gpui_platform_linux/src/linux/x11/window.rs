@@ -1235,9 +1235,9 @@ impl X11WindowStatePtr {
     }
 
     pub fn handle_input(&self, input: PlatformInput) {
-        if self.is_blocked() {
+        let Some(input) = crate::linux::filter_window_input(input, self.is_blocked()) else {
             return;
-        }
+        };
         let callback = self.callbacks.borrow_mut().input.take();
         if let Some(mut fun) = callback {
             let result = fun(input.clone());
