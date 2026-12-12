@@ -840,6 +840,11 @@ impl PlatformWindow for WebWindow {
     }
 
     fn text_input_state_changed(&self, change: TextInputStateChange) {
+        // The keyboard can still read the previous input's text. Reconcile
+        // it after this frame has installed or removed the input handler.
+        if matches!(change, TextInputStateChange::FocusLost) {
+            ImeMirror::schedule_sync(&self.inner);
+        }
         // React to editability transitions, not each frame: manually dismissing
         // the keyboard must remain effective until another editing gesture.
         // On desktop, the DOM input remains the keyboard event receiver even

@@ -194,6 +194,20 @@ try {
     await insert("ش");
     await delay(200);
     assert.equal(await evaluate("canvasCalls.length"), 0, "Unsupported scripts should stay native");
+    // Press the header and hold: pointerup would independently refresh the
+    // mirror and hide a missing sync when the text input loses focus.
+    const mirrorValue = () => evaluate('document.querySelector("textarea").value');
+    assert.equal(await mirrorValue(), "ش");
+    const press = { x: 10, y: 10, button: "left", clickCount: 1 };
+    await call("Input.dispatchMouseEvent", { ...press, type: "mousePressed", buttons: 1 });
+    await evaluate(`(async () => {
+        const mirror = document.querySelector("textarea");
+        for (let frame = 0; frame < 60 && mirror.value; frame++) {
+            await new Promise(resolve => requestAnimationFrame(resolve));
+        }
+    })()`);
+    assert.equal(await mirrorValue(), "", "Losing GPUI focus should clear the IME mirror");
+    await call("Input.dispatchMouseEvent", { ...press, type: "mouseReleased" });
     assert.deepEqual(errors, [], "Browser reported errors");
     console.log(`Canvas fallback checks passed. Screenshot and browser log: ${output}`);
 } finally {
