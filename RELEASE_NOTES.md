@@ -60,6 +60,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 - gpui_platform_linux: Request the Wayland password purpose and hidden-text and sensitive-data hints for secret text fields.
 - gpui_platform_web: Expose the canvas accessibility tree and supported actions to screen readers through an “Enable accessibility” button.
 - gpui_renderer_wgpu: Draw custom GPU textures in paint order using `gpui::surface` or `Window::paint_custom_surface` with a `WgpuSurfaceProducer`. Metal and DirectX skip custom sources.
+- gpui: Expose `Window::with_element_transformation` and `Transformation::into_matrix` for custom elements.
 - gpui: Add `Styled::transform` to rotate, scale and translate elements and their hitboxes after layout.
 - gpui: `gpui::queue` and its `PriorityQueueSender` and `PriorityQueueReceiver` re-exports are available on every target. They were limited to Windows, Linux, FreeBSD and the web unless the `test-support` or `bench-support` feature was on. ([#398](https://github.com/zed-industries/gpui/pull/398))
 - gpui: Add `MissingGlyph::for_text_indices`, which turns the text indices of glyphs that exhausted font fallback into one report per grapheme cluster, for platform text systems that implement `set_missing_glyph_sink`. ([#385](https://github.com/zed-industries/gpui/pull/385))
