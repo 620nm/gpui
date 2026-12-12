@@ -2213,12 +2213,18 @@ mod tests {
         let variable = include_bytes!("../../gpui/test_fonts/GpuiTestVariable.ttf");
         fonts.add_fonts(vec![
             std::borrow::Cow::Borrowed(variable),
-            std::borrow::Cow::Borrowed(include_bytes!("../../../assets/fonts/lilex/Lilex-Regular.ttf")),
+            std::borrow::Cow::Borrowed(include_bytes!(
+                "../../../assets/fonts/lilex/Lilex-Regular.ttf"
+            )),
         ])?;
         let requested = gpui::font("GpuiTestVariable");
         let previous = fonts.font_id(&requested)?;
         fonts.remove_fonts(&[requested.family.clone()])?;
-        assert!(!fonts.all_font_names().contains(&requested.family.to_string()));
+        assert!(
+            !fonts
+                .all_font_names()
+                .contains(&requested.family.to_string())
+        );
         assert!(fonts.glyph_for_char(previous, 'l').is_some());
         fonts.font_id(&gpui::font("Lilex"))?;
         fonts.add_fonts(vec![std::borrow::Cow::Borrowed(variable)])?;
