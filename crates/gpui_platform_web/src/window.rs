@@ -102,6 +102,9 @@ pub struct WebWindow {
     lifecycle: Rc<Cell<WebWindowLifecycle>>,
     active_window: Rc<RefCell<Option<AnyWindowHandle>>>,
     a11y: RefCell<Option<Rc<WebA11y>>>,
+    // GPUI takes the handler before repaint and restores it after paint.
+    // Keep its identity across that gap so ordinary repaints leave the IME alone.
+    input_focus: Option<gpui::FocusId>,
     _raf_closure: Closure<dyn FnMut()>,
     _resize_observer: Option<web_sys::ResizeObserver>,
     _resize_observer_closure: Closure<dyn FnMut(js_sys::Array)>,
@@ -278,6 +281,7 @@ impl WebWindow {
             lifecycle,
             active_window,
             a11y: RefCell::new(None),
+            input_focus: None,
             _raf_closure: raf_closure,
             _resize_observer: resize_observer,
             _resize_observer_closure: resize_observer_closure,
@@ -784,7 +788,12 @@ impl PlatformWindow for WebWindow {
     }
 
     fn set_input_handler(&mut self, input_handler: PlatformInputHandler) {
+        let focus = input_handler.focus_id();
         self.inner.state.borrow_mut().input_handler = Some(input_handler);
+        if self.input_focus != focus {
+            self.input_focus = focus;
+            ImeMirror::schedule_sync(&self.inner);
+        }
     }
 
     fn take_input_handler(&mut self) -> Option<PlatformInputHandler> {
@@ -856,7 +865,10 @@ impl PlatformWindow for WebWindow {
     fn text_input_state_changed(&self, change: TextInputStateChange) {
         // The keyboard can still read the previous input's text. Reconcile
         // it after this frame has installed or removed the input handler.
-        if matches!(change, TextInputStateChange::FocusLost) {
+        if matches!(
+            change,
+            TextInputStateChange::FocusGained | TextInputStateChange::FocusLost
+        ) {
             ImeMirror::schedule_sync(&self.inner);
         }
         // React to editability transitions, not each frame: manually dismissing

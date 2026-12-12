@@ -85,6 +85,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Fixed
 
+- gpui_platform_web: Refresh IME text and selection when focus moves between fields with identical input settings.
 - gpui: Preserve rounded parent clips through nested transforms and smooth rotated corners in local coordinates.
 
 - gpui_platform_linux: Preserve rapid X11 key releases and suppress only adjacent legacy repeat pairs.

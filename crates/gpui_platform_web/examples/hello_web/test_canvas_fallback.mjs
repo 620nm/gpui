@@ -237,6 +237,47 @@ try {
     })()`);
     assert.equal(await mirrorValue(), "", "Losing GPUI focus should clear the IME mirror");
     await call("Input.dispatchMouseEvent", { ...press, type: "mouseReleased" });
+    await call("Page.navigate", { url: origin });
+    for (let attempt = 0; attempt < 150; attempt++) {
+        if (await evaluate('location.pathname === "/" && document.readyState === "complete"')) break;
+        await delay(100);
+    }
+    await evaluate(`(async () => {
+        const fixture = await import("/mirror-test.js");
+        await fixture.default();
+        window.waitForMirror = async predicate => {
+            for (let frame = 0; frame < 300; frame++) {
+                if (predicate()) return;
+                await new Promise(resolve => requestAnimationFrame(resolve));
+            }
+            throw new Error("Timed out waiting for the input mirror");
+        };
+        await waitForMirror(() => document.querySelector("textarea")?.value === "one");
+        document.querySelector("button").click();
+        window.field = label => document.querySelector('[aria-label="' + label + '"]');
+        await waitForMirror(() => field("second"));
+    })()`);
+    // Accessibility clicks move GPUI focus without pointerup or keydown,
+    // either of which would independently schedule an IME sync.
+    for (const [text, type, sameElement] of [
+        ["second", "textarea", true],
+        ["third", "password", false],
+        ["four", "password", true],
+        ["one", "textarea", false],
+    ]) {
+        const state = await evaluate(`(async () => {
+            const previous = document.activeElement;
+            let blurred = false;
+            previous.addEventListener("blur", () => { blurred = true; }, { once: true });
+            const target = field("${text}");
+            target.click();
+            await waitForMirror(() => document.activeElement.getAttribute("aria-activedescendant") === target.id);
+            await waitForMirror(() => document.activeElement.value === "${text}");
+            const mirror = document.activeElement;
+            return [mirror.type, mirror.selectionStart, mirror.selectionEnd, blurred];
+        })()`);
+        assert.deepEqual(state, [type, text.length, text.length, !sameElement], text);
+    }
     assert.deepEqual(errors, [], "Browser reported errors");
     console.log(`Canvas fallback checks passed. Screenshot and browser log: ${output}`);
 } finally {
