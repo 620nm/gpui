@@ -145,6 +145,24 @@ try {
         `canvasCalls.filter(call => call.type === "fillText" && call.text === ${JSON.stringify(text)}).length`,
     );
 
+    // A pointer just outside the header must not round into its focusable
+    // parent at x = 0 and take focus away from the editor.
+    const stillEditing = await evaluate(`(async () => {
+        const canvas = document.querySelector("canvas");
+        for (const type of ["pointerdown", "pointerup"]) {
+            const event = new PointerEvent(type, {
+                pointerType: "mouse", button: 0, bubbles: true, cancelable: true,
+            });
+            Object.defineProperties(event, {
+                offsetX: { value: -0.5 }, offsetY: { value: 10 },
+            });
+            canvas.dispatchEvent(event);
+        }
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        return !document.querySelector("textarea").readOnly;
+    })()`);
+    assert.ok(stillEditing, "A fractional pointer outside the canvas should miss the header");
+
     await insert("Hello ©");
     await delay(200);
     assert.equal(await evaluate("canvasCalls.length"), 0, "Bundled glyphs should not use Canvas");
