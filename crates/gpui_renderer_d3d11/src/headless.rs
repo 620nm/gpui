@@ -332,13 +332,13 @@ mod tests {
             order: 0,
             border_style: BorderStyle::Solid,
             bounds,
-            content_mask: ContentMask { bounds },
+            content_mask: ContentMask::new(bounds),
             background: color.into(),
             border_color: color,
             corner_radii: Corners::default(),
             border_widths: Edges::default(),
             transformation: gpui::TransformationMatrix::unit(),
-            local_content_mask: ContentMask { bounds },
+            local_content_mask: ContentMask::new(bounds),
             pad: [0; 2],
         }
     }
@@ -444,7 +444,7 @@ mod tests {
             grayscale: false.into(),
             opacity: 1.0,
             bounds,
-            content_mask: ContentMask { bounds },
+            content_mask: ContentMask::new(bounds),
             corner_radii: Corners::default(),
         });
         scene.finish();

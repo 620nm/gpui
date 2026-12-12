@@ -33,6 +33,11 @@ struct Corners {
     float bottom_left;
 };
 
+struct ContentMask {
+    Bounds bounds;
+    Corners corner_radii;
+};
+
 struct Edges {
     float top;
     float right;
@@ -343,6 +348,27 @@ float quad_sdf(float2 pt, Bounds bounds, Corners corner_radii) {
     return quad_sdf_impl(corner_center_to_point, corner_radius);
 }
 
+bool has_rounded_corners(Corners corner_radii) {
+    return corner_radii.top_left != 0.0
+        || corner_radii.top_right != 0.0
+        || corner_radii.bottom_right != 0.0
+        || corner_radii.bottom_left != 0.0;
+}
+
+float content_mask_alpha(float2 pt, ContentMask mask) {
+    if (!has_rounded_corners(mask.corner_radii)) {
+        return 1.0;
+    }
+    float2 half_size = mask.bounds.size / 2.0;
+    float max_radius = max(0.0, min(half_size.x, half_size.y));
+    float2 center = mask.bounds.origin + half_size;
+    float2 center_to_point = pt - center;
+    float corner_radius = clamp(pick_corner_radius(center_to_point, mask.corner_radii), 0.0, max_radius);
+    float2 corner_to_point = abs(center_to_point) - half_size;
+    float2 corner_center_to_point = corner_to_point + corner_radius;
+    return saturate(0.5 - quad_sdf_impl(corner_center_to_point, corner_radius));
+}
+
 PreparedBackground prepare_background(Background background) {
     PreparedBackground output;
     output.tag = background.tag;
@@ -519,22 +545,15 @@ struct Quad {
     uint order;
     uint border_style;
     Bounds bounds;
-    Bounds content_mask;
+    ContentMask content_mask;
     Background background;
     Hsla border_color;
     Corners corner_radii;
     Edges border_widths;
     TransformationMatrix transformation;
-    Bounds local_content_mask;
+    ContentMask local_content_mask;
     uint2 pad;
 };
-
-bool has_rounded_corners(Corners corner_radii) {
-    return corner_radii.top_left != 0.0
-        || corner_radii.top_right != 0.0
-        || corner_radii.bottom_right != 0.0
-        || corner_radii.bottom_left != 0.0;
-}
 
 bool has_border(Edges border_widths) {
     return border_widths.top != 0.0
@@ -560,7 +579,8 @@ bool is_opaque_rectangle(Quad quad) {
         && quad.background.solid.a >= 1.0
         && !has_rounded_corners(quad.corner_radii)
         && !has_border(quad.border_widths)
-        && !is_transformed(quad.transformation);
+        && !is_transformed(quad.transformation)
+        && !has_rounded_corners(quad.content_mask.corner_radii);
 }
 
 StructuredBuffer<Quad> quads: register(t1);
@@ -584,7 +604,7 @@ QuadFragmentInput quad_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_
         float2 position = transformed_vertex(unit_vertex, quad.bounds, quad.transformation);
         device_position = to_device_position_impl(transform_position(position, quad.transformation));
     } else {
-        ClippedVertex vertex = clip_to_mask(unit_vertex, quad.bounds, quad.content_mask);
+        ClippedVertex vertex = clip_to_mask(unit_vertex, quad.bounds, quad.content_mask.bounds);
         device_position = to_device_position_impl(vertex.position);
     }
 
@@ -594,7 +614,10 @@ QuadFragmentInput quad_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_
     output.position = device_position;
     output.position.z = quad_depth(quad_id);
     output.border_color = border_color;
-    bool simple = !is_shaped(quad) && quad.background.tag == 0u && !transformed;
+    bool simple = !is_shaped(quad)
+        && quad.background.tag == 0u
+        && !transformed
+        && !has_rounded_corners(quad.content_mask.corner_radii);
     output.quad_id = quad_id | (simple ? SIMPLE_PRIMITIVE_FLAG : 0u);
     output.background = prepare_background(quad.background);
     return output;
@@ -612,11 +635,11 @@ float4 quad_fragment(QuadFragmentInput input): SV_Target {
     float2 position = input.position.xy;
     float pixel_scale = 1.0;
     if (is_transformed(quad.transformation)) {
-        if (any(distance_from_clip_rect_impl(position, quad.content_mask) < 0.0)) {
+        if (any(distance_from_clip_rect_impl(position, quad.content_mask.bounds) < 0.0)) {
             return float4(0.0, 0.0, 0.0, 0.0);
         }
         position = untransform_position(position, quad.transformation);
-        if (any(distance_from_clip_rect_impl(position, quad.local_content_mask) < 0.0)) {
+        if (any(distance_from_clip_rect_impl(position, quad.local_content_mask.bounds) < 0.0)) {
             return float4(0.0, 0.0, 0.0, 0.0);
         }
         pixel_scale = transformation_scale(quad.transformation);
@@ -682,7 +705,7 @@ float4 quad_fragment(QuadFragmentInput input): SV_Target {
 
     // Fast path for points that must be part of the background
     if (is_within_inner_straight_border && !is_near_rounded_corner) {
-        return background;
+        return background * float4(1.0, 1.0, 1.0, content_mask_alpha(input.position.xy, quad.content_mask));
     }
 
     // Signed distance of the point to the outside edge of the quad's border
@@ -892,7 +915,8 @@ float4 quad_fragment(QuadFragmentInput input): SV_Target {
         color = over(background, border_color);
     }
 
-    return color * float4(1.0, 1.0, 1.0, saturate((antialias_threshold - outer_sdf) * pixel_scale));
+    float mask_alpha = content_mask_alpha(input.position.xy, quad.content_mask);
+    return color * float4(1.0, 1.0, 1.0, saturate((antialias_threshold - outer_sdf) * pixel_scale) * mask_alpha);
 }
 
 /*
@@ -918,7 +942,7 @@ OpaqueQuadFragmentInput opaque_quad_vertex(uint vertex_id: SV_VertexID, uint ins
     }
 
     float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
-    ClippedVertex vertex = clip_to_mask(unit_vertex, quad.bounds, quad.content_mask);
+    ClippedVertex vertex = clip_to_mask(unit_vertex, quad.bounds, quad.content_mask.bounds);
 
     output.position = to_device_position_impl(vertex.position);
     output.position.z = quad_depth(quad_id);
@@ -941,14 +965,14 @@ struct Shadow {
     float blur_radius;
     Bounds bounds;
     Corners corner_radii;
-    Bounds content_mask;
+    ContentMask content_mask;
     Hsla color;
     Bounds shape_bounds;
     Corners shape_corner_radii;
     uint inset;
     uint pad; // align to 8 bytes
     TransformationMatrix transformation;
-    Bounds local_content_mask;
+    ContentMask local_content_mask;
 };
 
 struct PreparedBlurredRoundedRect {
@@ -1035,7 +1059,7 @@ ShadowFragmentInput shadow_vertex(uint vertex_id: SV_VertexID, uint instance_id:
         float2 position = transformed_vertex(unit_vertex, shadow.bounds, shadow.transformation);
         device_position = to_device_position_impl(transform_position(position, shadow.transformation));
     } else {
-        ClippedVertex vertex = clip_to_mask(unit_vertex, shadow.bounds, shadow.content_mask);
+        ClippedVertex vertex = clip_to_mask(unit_vertex, shadow.bounds, shadow.content_mask.bounds);
         device_position = to_device_position_impl(vertex.position);
     }
     float4 color = hsla_to_rgba(shadow.color);
@@ -1057,11 +1081,11 @@ float4 shadow_fragment(ShadowFragmentInput input): SV_TARGET {
     float2 position = input.position.xy;
     float pixel_scale = 1.0;
     if (is_transformed(shadow.transformation)) {
-        if (any(distance_from_clip_rect_impl(position, shadow.content_mask) < 0.0)) {
+        if (any(distance_from_clip_rect_impl(position, shadow.content_mask.bounds) < 0.0)) {
             return float4(0.0, 0.0, 0.0, 0.0);
         }
         position = untransform_position(position, shadow.transformation);
-        if (any(distance_from_clip_rect_impl(position, shadow.local_content_mask) < 0.0)) {
+        if (any(distance_from_clip_rect_impl(position, shadow.local_content_mask.bounds) < 0.0)) {
             return float4(0.0, 0.0, 0.0, 0.0);
         }
         pixel_scale = transformation_scale(shadow.transformation);
@@ -1084,6 +1108,7 @@ float4 shadow_fragment(ShadowFragmentInput input): SV_TARGET {
         alpha *= saturate(0.5 - element_distance * pixel_scale);
     }
 
+    alpha *= content_mask_alpha(input.position.xy, shadow.content_mask);
     return input.color * float4(1., 1., 1., alpha);
 }
 
@@ -1116,7 +1141,7 @@ struct PathTile {
 
 struct PathPaint {
     Bounds bounds;
-    Bounds content_mask;
+    ContentMask content_mask;
     Background color;
     uint even_odd;
     uint pad;
@@ -1141,8 +1166,8 @@ PathTileFragmentInput path_tile_vertex(uint vertex_id: SV_VertexID, uint tile_id
     // Neighboring tiles store their shared edge as the same number, so clipping each corner on its
     // own gives them bit-identical edges, which the rasterizer neither overlaps nor leaves gaps
     // between. Interpolating from an origin and a size would not.
-    float2 mask_top_left = paint.content_mask.origin;
-    float2 mask_bottom_right = paint.content_mask.origin + paint.content_mask.size;
+    float2 mask_top_left = paint.content_mask.bounds.origin;
+    float2 mask_bottom_right = paint.content_mask.bounds.origin + paint.content_mask.bounds.size;
     float2 top_left = clamp(tile.top_left, mask_top_left, mask_bottom_right);
     float2 bottom_right = clamp(tile.bottom_right, top_left, mask_bottom_right);
     float2 position = float2(
@@ -1151,7 +1176,8 @@ PathTileFragmentInput path_tile_vertex(uint vertex_id: SV_VertexID, uint tile_id
 
     PathTileFragmentInput output;
     output.position = to_device_position_impl(position);
-    output.tile_id = tile_index;
+    bool unrounded_mask = !has_rounded_corners(paint.content_mask.corner_radii);
+    output.tile_id = tile_index | (unrounded_mask ? SIMPLE_PRIMITIVE_FLAG : 0u);
     output.curve_box = float4(tile.curves_top_left, tile.curves_bottom_right);
     output.background = prepare_background(paint.color);
     return output;
@@ -1224,12 +1250,24 @@ void correct_for_endpoint(float2 endpoint, float step, float2 reference, float2 
 
 float4 path_tile_fragment(PathTileFragmentInput input): SV_Target {
     float2 center = floor(input.position.xy) + 0.5;
-    if (input.background.tag == 0u
-        && (any(center < input.curve_box.xy) || any(center > input.curve_box.zw))) {
+    bool unrounded_mask = (input.tile_id & SIMPLE_PRIMITIVE_FLAG) != 0u;
+    bool outside_curves = input.background.tag == 0u
+        && (any(center < input.curve_box.xy) || any(center > input.curve_box.zw));
+    if (unrounded_mask && outside_curves) {
         return input.background.color0;
     }
-    PathTile tile = path_tiles[input.tile_id];
+    PathTile tile = path_tiles[input.tile_id & ~SIMPLE_PRIMITIVE_FLAG];
     PathPaint paint = path_paints[tile.paint];
+    float mask_alpha = 1.0;
+    if (!unrounded_mask) {
+        mask_alpha = content_mask_alpha(input.position.xy, paint.content_mask);
+        if (mask_alpha == 0.0) {
+            return float4(0.0, 0.0, 0.0, 0.0);
+        }
+    }
+    if (outside_curves) {
+        return float4(input.background.color0.rgb, input.background.color0.a * mask_alpha);
+    }
 
     float2 winding = float(tile.backdrop);
     float2 weight = float2(0.0, 0.0);
@@ -1261,7 +1299,7 @@ float4 path_tile_fragment(PathTileFragmentInput input): SV_Target {
 
     float4 color =
         background_color(input.background, paint.color, paint.bounds, input.position.xy);
-    return float4(color.rgb, color.a * coverage);
+    return float4(color.rgb, color.a * coverage * mask_alpha);
 }
 
 /*
@@ -1274,12 +1312,12 @@ struct Underline {
     uint order;
     uint pad;
     Bounds bounds;
-    Bounds content_mask;
+    ContentMask content_mask;
     Hsla color;
     float thickness;
     uint wavy;
     TransformationMatrix transformation;
-    Bounds local_content_mask;
+    ContentMask local_content_mask;
 };
 
 struct UnderlineFragmentInput {
@@ -1300,7 +1338,7 @@ UnderlineFragmentInput underline_vertex(uint vertex_id: SV_VertexID, uint instan
         float2 position = transformed_vertex(unit_vertex, underline.bounds, underline.transformation);
         device_position = to_device_position_impl(transform_position(position, underline.transformation));
     } else {
-        ClippedVertex vertex = clip_to_mask(unit_vertex, underline.bounds, underline.content_mask);
+        ClippedVertex vertex = clip_to_mask(unit_vertex, underline.bounds, underline.content_mask.bounds);
         device_position = to_device_position_impl(vertex.position);
     }
     float4 color = hsla_to_rgba(underline.color);
@@ -1308,7 +1346,9 @@ UnderlineFragmentInput underline_vertex(uint vertex_id: SV_VertexID, uint instan
     UnderlineFragmentInput output;
     output.position = device_position;
     output.color = color;
-    bool simple = underline.wavy == 0u && !transformed;
+    bool simple = underline.wavy == 0u
+        && !transformed
+        && !has_rounded_corners(underline.content_mask.corner_radii);
     output.underline_id = underline_id | (simple ? SIMPLE_PRIMITIVE_FLAG : 0u);
     return output;
 }
@@ -1322,27 +1362,28 @@ float4 underline_fragment(UnderlineFragmentInput input): SV_Target {
     }
 
     Underline underline = underlines[input.underline_id];
-
     // Distances are measured in the underline's own space, where a device pixel spans
     // `1.0 / pixel_scale` units.
     float2 position = input.position.xy;
     float pixel_scale = 1.0;
+    float mask_alpha = content_mask_alpha(input.position.xy, underline.content_mask);
     if (is_transformed(underline.transformation)) {
-        if (any(distance_from_clip_rect_impl(position, underline.content_mask) < 0.0)) {
+        if (any(distance_from_clip_rect_impl(position, underline.content_mask.bounds) < 0.0)) {
             return float4(0.0, 0.0, 0.0, 0.0);
         }
         position = untransform_position(position, underline.transformation);
-        if (any(distance_from_clip_rect_impl(position, underline.local_content_mask) < 0.0)) {
+        if (any(distance_from_clip_rect_impl(position, underline.local_content_mask.bounds) < 0.0)) {
             return float4(0.0, 0.0, 0.0, 0.0);
         }
         pixel_scale = transformation_scale(underline.transformation);
         if (underline.wavy == 0u) {
             Corners square_corners = { 0.0, 0.0, 0.0, 0.0 };
             float distance = quad_sdf(position, underline.bounds, square_corners);
-            return input.color * float4(1., 1., 1., saturate(0.5 - distance * pixel_scale));
+            return input.color * float4(1., 1., 1., saturate(0.5 - distance * pixel_scale) * mask_alpha);
         }
+    } else if (underline.wavy == 0u) {
+        return input.color * float4(1., 1., 1., mask_alpha);
     }
-
     float half_thickness = underline.thickness * 0.5;
     float2 origin = underline.bounds.origin;
 
@@ -1358,7 +1399,7 @@ float4 underline_fragment(UnderlineFragmentInput input): SV_Target {
     float distance_from_bottom_border = distance_in_pixels + half_thickness;
     float alpha = saturate(
         0.5 - max(-distance_from_bottom_border, distance_from_top_border) * pixel_scale);
-    return input.color * float4(1., 1., 1., alpha);
+    return input.color * float4(1., 1., 1., alpha * mask_alpha);
 }
 
 /*
@@ -1372,10 +1413,10 @@ struct MonochromeSprite {
     uint pad;
     AtlasTile tile;
     Bounds bounds;
-    Bounds content_mask;
+    ContentMask content_mask;
     Hsla color;
     TransformationMatrix transformation;
-    Bounds local_content_mask;
+    ContentMask local_content_mask;
 };
 
 struct MonochromeSpriteFragmentInput {
@@ -1384,6 +1425,7 @@ struct MonochromeSpriteFragmentInput {
     nointerpolation float4 color: COLOR;
     float4 clip_distance: SV_ClipDistance0;
     float4 local_clip_distance: SV_ClipDistance1;
+    nointerpolation uint sprite_id: TEXCOORD0;
 };
 
 StructuredBuffer<MonochromeSprite> mono_sprites: register(t1);
@@ -1394,9 +1436,9 @@ MonochromeSpriteFragmentInput monochrome_sprite_vertex(uint vertex_id: SV_Vertex
     MonochromeSprite sprite = mono_sprites[sprite_id];
     float4 device_position =
         to_device_position_transformed(unit_vertex, sprite.bounds, sprite.transformation);
-    float4 clip_distance = distance_from_clip_rect_transformed(unit_vertex, sprite.bounds, sprite.content_mask, sprite.transformation);
+    float4 clip_distance = distance_from_clip_rect_transformed(unit_vertex, sprite.bounds, sprite.content_mask.bounds, sprite.transformation);
     float2 local_position = unit_vertex * sprite.bounds.size + sprite.bounds.origin;
-    float4 local_clip_distance = distance_from_clip_rect_impl(local_position, sprite.local_content_mask);
+    float4 local_clip_distance = distance_from_clip_rect_impl(local_position, sprite.local_content_mask.bounds);
     float2 tile_position = to_tile_position(unit_vertex, sprite.tile);
     float4 color = hsla_to_rgba(sprite.color);
 
@@ -1406,6 +1448,8 @@ MonochromeSpriteFragmentInput monochrome_sprite_vertex(uint vertex_id: SV_Vertex
     output.color = color;
     output.clip_distance = clip_distance;
     output.local_clip_distance = local_clip_distance;
+    bool simple = !has_rounded_corners(sprite.content_mask.corner_radii);
+    output.sprite_id = sprite_id | (simple ? SIMPLE_PRIMITIVE_FLAG : 0u);
     return output;
 }
 
@@ -1462,7 +1506,12 @@ float3 apply_contrast_and_gamma_correction3(float3 sample, float3 color, float e
 float4 monochrome_sprite_fragment(MonochromeSpriteFragmentInput input): SV_Target {
     float sample = t_sprite.Sample(s_sprite, input.tile_position).r;
     float alpha_corrected = apply_contrast_and_gamma_correction(sample, input.color.rgb, grayscale_enhanced_contrast, gamma_ratios);
-    return float4(input.color.rgb, input.color.a * alpha_corrected);
+    float mask_alpha = 1.0;
+    if ((input.sprite_id & SIMPLE_PRIMITIVE_FLAG) == 0u) {
+        MonochromeSprite sprite = mono_sprites[input.sprite_id];
+        mask_alpha = content_mask_alpha(input.position.xy, sprite.content_mask);
+    }
+    return float4(input.color.rgb, input.color.a * alpha_corrected * mask_alpha);
 }
 
 MonochromeSpriteFragmentInput subpixel_sprite_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_InstanceID) {
@@ -1475,10 +1524,15 @@ SubpixelSpriteFragmentOutput subpixel_sprite_fragment(MonochromeSpriteFragmentIn
         sample = sample.bgr;
     }
     float3 alpha_corrected = apply_contrast_and_gamma_correction3(sample, input.color.rgb, subpixel_enhanced_contrast, gamma_ratios);
+    float mask_alpha = 1.0;
+    if ((input.sprite_id & SIMPLE_PRIMITIVE_FLAG) == 0u) {
+        MonochromeSprite sprite = mono_sprites[input.sprite_id];
+        mask_alpha = content_mask_alpha(input.position.xy, sprite.content_mask);
+    }
 
     SubpixelSpriteFragmentOutput output;
     output.foreground = float4(input.color.rgb, 1.0f);
-    output.alpha = float4(input.color.a * alpha_corrected, 1.0f);
+    output.alpha = float4(input.color.a * alpha_corrected * mask_alpha, 1.0f);
     return output;
 }
 
@@ -1495,10 +1549,10 @@ struct PolychromeSprite {
     uint grayscale;
     float opacity;
     Bounds bounds;
-    Bounds content_mask;
+    ContentMask content_mask;
     Corners corner_radii;
     TransformationMatrix transformation;
-    Bounds local_content_mask;
+    ContentMask local_content_mask;
 };
 
 struct PolychromeSpriteFragmentInput {
@@ -1533,7 +1587,7 @@ PolychromeSpriteFragmentInput polychrome_sprite_vertex(uint vertex_id: SV_Vertex
         device_position = to_device_position_impl(transform_position(position, sprite.transformation));
         tile_position = to_tile_position((position - sprite.bounds.origin) / sprite.bounds.size, sprite.tile);
     } else {
-        ClippedVertex vertex = clip_to_mask(unit_vertex, sprite.bounds, sprite.content_mask);
+        ClippedVertex vertex = clip_to_mask(unit_vertex, sprite.bounds, sprite.content_mask.bounds);
         device_position = to_device_position_impl(vertex.position);
         tile_position = to_tile_position(vertex.unit_vertex, sprite.tile);
     }
@@ -1541,7 +1595,10 @@ PolychromeSpriteFragmentInput polychrome_sprite_vertex(uint vertex_id: SV_Vertex
     PolychromeSpriteFragmentInput output;
     output.position = device_position;
     output.tile_position = tile_position;
-    bool simple = !has_rounded_corners(sprite.corner_radii) && sprite.grayscale == 0u && !transformed;
+    bool simple = !has_rounded_corners(sprite.corner_radii)
+        && !has_rounded_corners(sprite.content_mask.corner_radii)
+        && sprite.grayscale == 0u
+        && !transformed;
     output.sprite_id = sprite_id | (simple ? SIMPLE_PRIMITIVE_FLAG : 0u);
     output.opacity = sprite.opacity;
     output.tile_texel_centers = tile_texel_centers(sprite.tile);
@@ -1564,11 +1621,11 @@ float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Targe
     float2 position = input.position.xy;
     float pixel_scale = 1.0;
     if (is_transformed(sprite.transformation)) {
-        if (any(distance_from_clip_rect_impl(position, sprite.content_mask) < 0.0)) {
+        if (any(distance_from_clip_rect_impl(position, sprite.content_mask.bounds) < 0.0)) {
             return float4(0.0, 0.0, 0.0, 0.0);
         }
         position = untransform_position(position, sprite.transformation);
-        if (any(distance_from_clip_rect_impl(position, sprite.local_content_mask) < 0.0)) {
+        if (any(distance_from_clip_rect_impl(position, sprite.local_content_mask.bounds) < 0.0)) {
             return float4(0.0, 0.0, 0.0, 0.0);
         }
         pixel_scale = transformation_scale(sprite.transformation);
@@ -1578,6 +1635,7 @@ float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Targe
         color.rgb = dot(color.rgb, GRAYSCALE_FACTORS);
     }
     float distance = quad_sdf(position, sprite.bounds, sprite.corner_radii);
-    color.a *= input.opacity * saturate(0.5 - distance * pixel_scale);
+    float mask_alpha = content_mask_alpha(input.position.xy, sprite.content_mask);
+    color.a *= input.opacity * saturate(0.5 - distance * pixel_scale) * mask_alpha;
     return color;
 }

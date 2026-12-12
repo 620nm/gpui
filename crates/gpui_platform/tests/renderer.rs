@@ -38,12 +38,15 @@ fn gradient_midpoint(
         order: 0,
         border_style: BorderStyle::Solid,
         bounds,
-        content_mask: ContentMask { bounds },
+        content_mask: ContentMask::new(bounds),
         background: linear_gradient(90., linear_color_stop(from, 0.), linear_color_stop(to, 1.))
             .color_space(color_space),
         border_color: from,
         corner_radii: Corners::default(),
         border_widths: Edges::default(),
+        transformation: gpui::TransformationMatrix::unit(),
+        local_content_mask: ContentMask::new(bounds),
+        pad: [0; 2],
     });
     scene.finish();
     let size = Size {
@@ -86,5 +89,49 @@ fn gradients_interpolate_in_their_color_space() -> Result<()> {
     assert_color(midpoint, [128, 128, 128, 255]);
     let midpoint = gradient_midpoint(renderer, dark, light, ColorSpace::Oklab)?;
     assert_color(midpoint, [125, 125, 125, 255]);
+    Ok(())
+}
+
+#[test]
+fn rounded_content_mask_clips_opaque_quads() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    let bounds = Bounds::new(Point::default(), Size::new(64.0.into(), 64.0.into()));
+    let mut scene = Scene::default();
+    for (color, content_mask) in [
+        (gpui::blue(), ContentMask::new(bounds)),
+        (
+            gpui::red(),
+            ContentMask::rounded(
+                bounds,
+                Corners {
+                    top_left: 16.0.into(),
+                    ..Corners::default()
+                },
+            ),
+        ),
+    ] {
+        scene.insert_primitive(Quad {
+            order: 0,
+            border_style: BorderStyle::Solid,
+            bounds,
+            content_mask,
+            background: color.into(),
+            border_color: color,
+            corner_radii: Corners::default(),
+            border_widths: Edges::default(),
+            transformation: gpui::TransformationMatrix::unit(),
+            local_content_mask: ContentMask::new(bounds),
+            pad: [0; 2],
+        });
+    }
+    scene.finish();
+
+    let size = Size::new(DevicePixels(64), DevicePixels(64));
+    let image = renderer.render_scene_to_image(&scene, size)?;
+    assert_color(image.get_pixel(0, 0).0, [0, 0, 255, 255]);
+    assert_color(image.get_pixel(63, 0).0, [255, 0, 0, 255]);
+    assert_color(image.get_pixel(32, 32).0, [255, 0, 0, 255]);
+    let [red, _, blue, _] = image.get_pixel(4, 4).0;
+    assert!(red > 0 && blue > 0, "expected a blended corner edge");
     Ok(())
 }
