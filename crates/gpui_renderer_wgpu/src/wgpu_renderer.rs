@@ -1,4 +1,7 @@
-use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext};
+use crate::{
+    CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext, WgpuSurfaceProducer,
+    wgpu_surface::surface_target,
+};
 use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
 use gpui::{
@@ -98,7 +101,13 @@ impl From<Bounds<ScaledPixels>> for PodBounds {
 struct SurfaceParams {
     bounds: PodBounds,
     content_mask: PodBounds,
+    /// `fs_surface`'s source kind (see `SurfaceParams` in `shaders.wgsl`).
+    kind: u32,
+    opacity: f32,
+    pad: [u32; 2],
 }
+
+const _: () = assert!(size_of::<SurfaceParams>() == 48);
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -131,7 +140,6 @@ struct WgpuPipelines {
     mono_sprites: wgpu::RenderPipeline,
     subpixel_sprites: Option<wgpu::RenderPipeline>,
     poly_sprites: wgpu::RenderPipeline,
-    #[allow(dead_code)]
     surfaces: wgpu::RenderPipeline,
     premultiplied_alpha: bool,
 }
@@ -204,6 +212,8 @@ struct WgpuResources {
     globals_buffer: wgpu::Buffer,
     globals_bind_group: wgpu::BindGroup,
     instance_data: InstanceData,
+    /// One `SurfaceParams` uniform per custom surface drawn in a frame, reused.
+    surface_params: Vec<wgpu::Buffer>,
 }
 
 struct CachedTextureBindGroup {
@@ -1027,6 +1037,10 @@ impl WgpuRendererCore {
             &shader_module,
         );
 
+        // Surface textures are premultiplied, so `fs_surface` returns premultiplied
+        // color whatever the target's alpha mode. In straight-alpha mode this lands
+        // the same bytes as un-premultiplying for `ALPHA_BLENDING` would, without
+        // the division.
         let surfaces = create_pipeline(
             "surfaces",
             "vs_surface",
@@ -1035,7 +1049,10 @@ impl WgpuRendererCore {
             &layouts.surfaces,
             None,
             wgpu::PrimitiveTopology::TriangleStrip,
-            &[Some(color_target)],
+            &[Some(wgpu::ColorTargetState {
+                blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                ..color_target
+            })],
             false,
             &shader_module,
         );
@@ -1355,6 +1372,7 @@ impl WgpuRendererCore {
                 globals_buffer,
                 globals_bind_group,
                 instance_data,
+                surface_params: Vec::new(),
             },
             atlas,
             gamma_offset,
@@ -1478,6 +1496,7 @@ impl WgpuRendererCore {
         );
         self.prepare_texture_bind_groups(scene);
         self.ensure_depth_texture(size)?;
+        let surface_bind_groups = self.produce_surfaces(scene, size);
         let depth_view = &self
             .depth_texture
             .as_ref()
@@ -1621,9 +1640,14 @@ impl WgpuRendererCore {
                             &mut pass,
                         )?;
                     }
-                    // Surfaces are macOS-only for video playback and are not
-                    // implemented by the WGPU renderer.
-                    PrimitiveBatch::Surfaces(_surfaces) => {}
+                    PrimitiveBatch::Surfaces(range) => {
+                        let resources = self.resources();
+                        for bind_group in surface_bind_groups[range].iter().flatten() {
+                            pass.set_pipeline(&resources.pipelines.surfaces);
+                            pass.set_bind_group(1, bind_group, &[]);
+                            pass.draw(0..4, 0..1);
+                        }
+                    }
                     // Native views are only composited by the Metal renderer.
                     PrimitiveBatch::NativeViews(_) => {}
                 }
@@ -1637,6 +1661,95 @@ impl WgpuRendererCore {
             .queue
             .submit(std::iter::once(encoder.finish()));
         Ok(())
+    }
+
+    /// Asks each visible custom surface's producer for a texture of its visible
+    /// part, submitting the producer's commands ahead of the frame; one bind
+    /// group per surface that is drawn.
+    fn produce_surfaces(
+        &mut self,
+        scene: &Scene,
+        viewport_size: Size<DevicePixels>,
+    ) -> Vec<Option<wgpu::BindGroup>> {
+        let resources = &mut self.resources;
+        let mut bind_groups = Vec::with_capacity(scene.surfaces.len());
+        for (index, surface) in scene.surfaces.iter().enumerate() {
+            let custom = match &surface.source {
+                gpui::SurfaceSource::Custom(custom) => custom,
+                #[cfg(any(target_os = "macos", target_os = "ios"))]
+                gpui::SurfaceSource::Surface(_) => {
+                    bind_groups.push(None);
+                    continue;
+                }
+            };
+            let Some(producer) = custom.downcast_ref::<WgpuSurfaceProducer>() else {
+                bind_groups.push(None);
+                continue;
+            };
+            let Some(target) =
+                surface_target(surface.bounds, surface.content_mask.bounds, viewport_size)
+            else {
+                bind_groups.push(None);
+                continue;
+            };
+            if resources.surface_params.len() <= index {
+                resources.surface_params.resize_with(index + 1, || {
+                    resources.device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("surface_params"),
+                        size: std::mem::size_of::<SurfaceParams>() as u64,
+                        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    })
+                });
+            }
+            let params_buffer = &resources.surface_params[index];
+            let bound = producer.produce(&resources.device, &resources.queue, &target, |texture| {
+                let bind_group = resources
+                    .device
+                    .create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("surface_bind_group"),
+                        layout: &resources.bind_group_layouts.surfaces,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: params_buffer.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: wgpu::BindingResource::TextureView(&texture.view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: wgpu::BindingResource::TextureView(&texture.view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: wgpu::BindingResource::Sampler(&resources.atlas_sampler),
+                            },
+                        ],
+                    });
+                (bind_group, texture.format.has_srgb_suffix())
+            });
+            let Some((bind_group, is_srgb)) = bound else {
+                bind_groups.push(None);
+                continue;
+            };
+            let params = SurfaceParams {
+                bounds: target
+                    .visible
+                    .map(|coordinate| ScaledPixels(coordinate.0 as f32))
+                    .into(),
+                content_mask: surface.content_mask.bounds.into(),
+                kind: if is_srgb { 2 } else { 1 },
+                opacity: surface.opacity,
+                pad: [0; 2],
+            };
+            resources
+                .queue
+                .write_buffer(params_buffer, 0, bytemuck::bytes_of(&params));
+            bind_groups.push(Some(bind_group));
+        }
+        bind_groups
     }
 
     fn ensure_depth_texture(&mut self, size: Size<DevicePixels>) -> Result<()> {
@@ -2931,6 +3044,8 @@ impl RenderingParameters {
 
 #[cfg(test)]
 mod tests {
+    mod custom_surfaces;
+
     use super::*;
     use gpui::{
         BorderStyle, ColorSpace, ContentMask, Corners, Edges, Hsla, MonochromeSprite, PathCurve,
