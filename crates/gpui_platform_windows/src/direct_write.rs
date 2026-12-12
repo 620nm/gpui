@@ -86,7 +86,6 @@ struct DirectWriteComponents {
     locale: HSTRING,
     factory: IDWriteFactory5,
     in_memory_loader: IDWriteInMemoryFontFileLoader,
-    builder: IDWriteFontSetBuilder1,
     text_renderer: TextRendererWrapper,
     system_ui_font_name: SharedString,
     system_subpixel_rendering: bool,
@@ -104,6 +103,7 @@ impl Drop for DirectWriteComponents {
 
 struct DirectWriteState {
     system_font_collection: IDWriteFontCollection1,
+    custom_font_set_builder: IDWriteFontSetBuilder1,
     custom_font_collection: IDWriteFontCollection1,
     fonts: Vec<FontInfo>,
     font_to_font_id: FxHashMap<Font, FontId>,
@@ -124,7 +124,6 @@ impl DirectWriteTextSystem {
         // `DirectWriteTextSystem` to run on `win10 1703`+.
         let in_memory_loader = unsafe { factory.CreateInMemoryFontFileLoader()? };
         unsafe { factory.RegisterFontFileLoader(&in_memory_loader)? };
-        let builder = unsafe { factory.CreateFontSetBuilder()? };
         let mut locale = [0u16; LOCALE_NAME_MAX_LENGTH as usize];
         unsafe { GetUserDefaultLocaleName(&mut locale) };
         let locale = HSTRING::from_wide(&locale);
@@ -136,7 +135,6 @@ impl DirectWriteTextSystem {
             locale,
             factory,
             in_memory_loader,
-            builder,
             text_renderer,
             system_ui_font_name,
             system_subpixel_rendering,
@@ -149,7 +147,11 @@ impl DirectWriteTextSystem {
                 .GetSystemFontCollection(false, &mut result, false)?;
             result.context("Failed to get system font collection")?
         };
-        let custom_font_set = unsafe { components.builder.CreateFontSet()? };
+        // SAFETY: The initialized factory returns an owned builder, which stays alive
+        // while its initial font set is created.
+        let custom_font_set_builder = unsafe { components.factory.CreateFontSetBuilder()? };
+        // SAFETY: The builder was created by this factory and is still alive.
+        let custom_font_set = unsafe { custom_font_set_builder.CreateFontSet()? };
         let custom_font_collection = unsafe {
             components
                 .factory
@@ -160,6 +162,7 @@ impl DirectWriteTextSystem {
             components,
             state: RwLock::new(DirectWriteState {
                 system_font_collection,
+                custom_font_set_builder,
                 custom_font_collection,
                 fonts: Vec::new(),
                 font_to_font_id: FxHashMap::default(),
@@ -179,6 +182,10 @@ impl PlatformTextSystem for DirectWriteTextSystem {
     fn add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> Result<AddedFonts> {
         self.state.write().add_fonts(&self.components, fonts)?;
         Ok(AddedFonts::NotReported)
+    }
+
+    fn remove_fonts(&self, families: &[SharedString]) -> Result<()> {
+        self.state.write().remove_fonts(&self.components, families)
     }
 
     fn all_font_names(&self) -> Vec<String> {
@@ -359,7 +366,7 @@ impl DirectWriteState {
                             data.len() as _,
                             None,
                         )?;
-                    components.builder.AddFontFile(&font_file)?;
+                    self.custom_font_set_builder.AddFontFile(&font_file)?;
                 },
                 Cow::Owned(data) => unsafe {
                     let font_file = components
@@ -370,14 +377,62 @@ impl DirectWriteState {
                             data.len() as _,
                             None,
                         )?;
-                    components.builder.AddFontFile(&font_file)?;
+                    self.custom_font_set_builder.AddFontFile(&font_file)?;
                 },
             }
         }
-        let set = unsafe { components.builder.CreateFontSet()? };
+        let set = unsafe { self.custom_font_set_builder.CreateFontSet()? };
         let collection = unsafe { components.factory.CreateFontCollectionFromFontSet(&set)? };
         self.custom_font_collection = collection;
 
+        Ok(())
+    }
+
+    fn remove_fonts(
+        &mut self,
+        components: &DirectWriteComponents,
+        families: &[SharedString],
+    ) -> Result<()> {
+        // SAFETY: The factory and collection remain alive during enumeration. The
+        // index is bounded by DirectWrite's count, and the builder retains its
+        // face references. Publish only after both replacement objects are ready.
+        let (builder, collection) = unsafe {
+            let builder = components.factory.CreateFontSetBuilder()?;
+            let mut removed_any = false;
+            let current = self.custom_font_collection.GetFontSet()?;
+            'faces: for index in 0..current.GetFontCount() {
+                // Variable fonts can be listed by either name in all_font_names.
+                for property in [
+                    DWRITE_FONT_PROPERTY_ID_WEIGHT_STRETCH_STYLE_FAMILY_NAME,
+                    DWRITE_FONT_PROPERTY_ID_TYPOGRAPHIC_FAMILY_NAME,
+                ] {
+                    let mut exists = BOOL(0);
+                    let mut names = None;
+                    current.GetPropertyValues3(index, property, &mut exists, &mut names)?;
+                    if exists.as_bool() {
+                        let names = names.context("Missing DirectWrite family names")?;
+                        let name = get_name(names, &components.locale)?;
+                        if families.iter().any(|family| family.as_ref() == name) {
+                            removed_any = true;
+                            continue 'faces;
+                        }
+                    }
+                }
+                builder.AddFontFaceReference2(&current.GetFontFaceReference(index)?)?;
+            }
+            if !removed_any {
+                return Ok(());
+            }
+            let set = builder.CreateFontSet()?;
+            let collection = components.factory.CreateFontCollectionFromFontSet(&set)?;
+            (builder, collection)
+        };
+        self.custom_font_collection = collection;
+        self.custom_font_set_builder = builder;
+        // DirectWrite's loader retains the bytes, so previously issued IDs keep
+        // working. New lookups must also rebuild fallback mappings to this collection.
+        self.font_to_font_id.clear();
+        self.font_info_cache.clear();
         Ok(())
     }
 
@@ -2149,6 +2204,25 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn removing_added_fonts_preserves_other_families_and_existing_ids() -> Result<()> {
+        let fonts = DirectWriteTextSystem::new()?;
+        let variable = include_bytes!("../../gpui/test_fonts/GpuiTestVariable.ttf");
+        fonts.add_fonts(vec![
+            std::borrow::Cow::Borrowed(variable),
+            std::borrow::Cow::Borrowed(include_bytes!("../../../assets/fonts/lilex/Lilex-Regular.ttf")),
+        ])?;
+        let requested = gpui::font("GpuiTestVariable");
+        let previous = fonts.font_id(&requested)?;
+        fonts.remove_fonts(&[requested.family.clone()])?;
+        assert!(!fonts.all_font_names().contains(&requested.family.to_string()));
+        assert!(fonts.glyph_for_char(previous, 'l').is_some());
+        fonts.font_id(&gpui::font("Lilex"))?;
+        fonts.add_fonts(vec![std::borrow::Cow::Borrowed(variable)])?;
+        assert_ne!(previous, fonts.font_id(&requested)?);
         Ok(())
     }
 
