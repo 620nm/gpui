@@ -353,6 +353,17 @@ impl ImeMirror {
         self.password.set_read_only(read_only);
     }
 
+    // The active descendant lives outside the focused textbox. ARIA permits
+    // this when the textbox controls the subtree containing the descendant.
+    // Either input can take focus before the next accessibility update.
+    pub(crate) fn set_accessibility_container(&self, container_id: &str) {
+        for element in self.elements() {
+            if let Err(error) = element.set_attribute("aria-controls", container_id) {
+                log::warn!("Failed to link the accessibility tree: {error:?}");
+            }
+        }
+    }
+
     /// Points assistive technology at the element that stands in for GPUI's
     /// focused node (see [`crate::a11y`]). Focus stays on this element so that
     /// it keeps receiving keyboard input, so without this, screen readers

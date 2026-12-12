@@ -56,6 +56,13 @@ impl WebA11y {
         let body = document.body().context("No `body` found on document")?;
 
         let container = create_element(&document, "div")?;
+        for index in 0.. {
+            let id = format!("gpui-a11y-container-{index}");
+            if document.get_element_by_id(&id).is_none() {
+                container.set_id(&id);
+                break;
+            }
+        }
         set_style(
             &container,
             &[
@@ -172,6 +179,9 @@ impl WebA11y {
             .and_then(|document| document.active_element())
             .is_some_and(|active| &active == element);
         element.remove();
+        window
+            .ime_mirror
+            .set_accessibility_container(&self.container.id());
         if let Some(tree_update) = (self.callbacks.activation)() {
             self.update(tree_update, window);
         }
