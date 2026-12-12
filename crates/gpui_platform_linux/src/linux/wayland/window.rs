@@ -5,7 +5,7 @@ use std::{
     ptr::NonNull,
     rc::Rc,
     sync::Arc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use calloop::ping::Ping;
@@ -140,6 +140,7 @@ pub struct WaylandWindowState {
     hovered: bool,
     redraw_requested: bool,
     presentation: PresentationState,
+    consecutive_render_failures: u32,
     pending_frame_callback: Option<wl_callback::WlCallback>,
     in_progress_configure: Option<InProgressConfigure>,
     resize_throttle: bool,
@@ -687,6 +688,7 @@ impl WaylandWindowState {
             hovered: false,
             redraw_requested: false,
             presentation: PresentationState::Unpresented,
+            consecutive_render_failures: 0,
             pending_frame_callback: None,
             in_progress_window_controls: None,
             window_controls: WindowControls::default(),
@@ -751,7 +753,26 @@ enum PresentationState {
     RetryAfterPresent,
 }
 
+const FRAME_RETRY_INTERVAL: Duration = Duration::from_micros(16_667);
+
 impl PresentationState {
+    fn retry_interval(self, frame_loop: FrameLoop, consecutive_failures: u32) -> Option<Duration> {
+        if frame_loop == FrameLoop::PresentationFailed {
+            if consecutive_failures > 0 {
+                // No new content was committed to trigger a callback. Cap the
+                // backoff at about a second if the GPU stays out of memory.
+                let exponent = (consecutive_failures - 1).min(6);
+                return Some(FRAME_RETRY_INTERVAL * (1 << exponent));
+            }
+            if self == Self::RetryAfterPresent {
+                // Let the compositor pace an occluded window.
+                return None;
+            }
+        }
+        // The first presentation and throttled ticks may never get a callback.
+        Some(FRAME_RETRY_INTERVAL)
+    }
+
     fn requires_presentation(self) -> bool {
         matches!(
             self,
@@ -1089,12 +1110,10 @@ impl WaylandWindowStatePtr {
         }
 
         if state.presentation.requires_presentation() {
-            // Before the first present, or when throttling skipped draw, a
-            // callback may never arrive. Otherwise let the compositor pace
-            // retries so an occluded window does not keep polling.
-            if frame_loop == FrameLoop::PresentationFailed
-                && state.presentation == PresentationState::RetryAfterPresent
-            {
+            let Some(interval) = state
+                .presentation
+                .retry_interval(frame_loop, state.consecutive_render_failures)
+            else {
                 if state.pending_frame_callback.is_none() {
                     let callback = state.surface.frame(&state.globals.qh, state.surface.id());
                     state.pending_frame_callback = Some(callback);
@@ -1102,13 +1121,13 @@ impl WaylandWindowStatePtr {
                 state.surface.commit();
                 self.frame_loop.set(FrameLoop::AwaitingCallback);
                 return;
-            }
+            };
 
             self.frame_loop.set(FrameLoop::RetryScheduled);
             let surface_id = state.surface.id();
             let client = state.client.clone();
             drop(state);
-            client.schedule_frame_retry(&surface_id);
+            client.schedule_frame_retry(&surface_id, interval);
             return;
         }
 
@@ -1117,7 +1136,7 @@ impl WaylandWindowStatePtr {
             let surface_id = state.surface.id();
             let client = state.client.clone();
             drop(state);
-            client.schedule_frame_retry(&surface_id);
+            client.schedule_frame_retry(&surface_id, FRAME_RETRY_INTERVAL);
             return;
         }
 
@@ -2241,7 +2260,6 @@ impl PlatformWindow for WaylandWindow {
         }
 
         // Surface state changed during this GPUI tick is included in this presentation.
-        state.redraw_requested = false;
         if state.pending_frame_callback.is_none() {
             let callback = state.surface.frame(&state.globals.qh, state.surface.id());
             state.pending_frame_callback = Some(callback);
@@ -2254,9 +2272,12 @@ impl PlatformWindow for WaylandWindow {
             self.0.frame_loop.set(FrameLoop::PresentationFailed);
         }
 
-        if renderer.needs_redraw() {
-            state.redraw_requested = true;
-        }
+        state.redraw_requested = renderer.needs_redraw();
+        state.consecutive_render_failures = if state.redraw_requested {
+            state.consecutive_render_failures.saturating_add(1)
+        } else {
+            0
+        };
     }
 
     fn schedule_frame(&self) {
@@ -2800,7 +2821,29 @@ mod layer_shell_size_tests {
 
 #[cfg(test)]
 mod presentation_state_tests {
-    use super::PresentationState;
+    use super::{FRAME_RETRY_INTERVAL, FrameLoop, PresentationState};
+
+    #[test]
+    fn renderer_failures_back_off_without_waiting_for_a_callback() {
+        let retry = PresentationState::Presented.failed();
+        let failed = FrameLoop::PresentationFailed;
+        assert_eq!(retry.retry_interval(failed, 0), None);
+        assert_eq!(retry.retry_interval(failed, 1), Some(FRAME_RETRY_INTERVAL));
+        assert_eq!(retry.retry_interval(failed, 2), Some(FRAME_RETRY_INTERVAL * 2));
+        assert_eq!(retry.retry_interval(failed, 7), Some(FRAME_RETRY_INTERVAL * 64));
+        assert_eq!(
+            retry.retry_interval(failed, u32::MAX),
+            Some(FRAME_RETRY_INTERVAL * 64)
+        );
+
+        // Throttling can skip draw on a retry tick. It must still wake up.
+        assert_eq!(
+            retry.retry_interval(FrameLoop::Ticking, 7),
+            Some(FRAME_RETRY_INTERVAL)
+        );
+        let initial = PresentationState::Unpresented.failed();
+        assert_eq!(initial.retry_interval(failed, 0), Some(FRAME_RETRY_INTERVAL));
+    }
 
     #[test]
     fn failure_tracks_whether_the_surface_has_presented() {
