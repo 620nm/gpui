@@ -17,7 +17,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use gpui::{Autocapitalize, TextInputAction, TextInputConfiguration};
+use gpui::{Autocapitalize, Bounds, Pixels, TextInputAction, TextInputConfiguration};
 use wasm_bindgen::JsCast;
 
 use crate::window::WebWindowInner;
@@ -104,6 +104,10 @@ impl ImeMirror {
         style.set_property("width", "1px").ok();
         style.set_property("height", "1px").ok();
         style.set_property("opacity", "0").ok();
+        // The invisible mirror sits over the canvas at the caret.
+        style
+            .set_property("pointer-events", "none")
+            .map_err(|error| anyhow::anyhow!("Failed to disable IME hit testing: {error:?}"))?;
         // Android Chrome zooms the visual viewport onto a focused text input
         // whose font is smaller than 16px; with page zoom disabled the user
         // can never zoom back out, so keep the hidden IME input at 16px.
@@ -222,6 +226,22 @@ impl ImeMirror {
             .set_attribute("inputmode", if enabled { "text" } else { "none" })
         {
             log::warn!("Failed to configure input mode: {error:?}");
+        }
+    }
+
+    pub(crate) fn set_caret_bounds(&self, bounds: Bounds<Pixels>) {
+        let style = self.element.style();
+        // Fit exactly one line so the textarea's own caret stays aligned
+        // even when it has scrolled through several lines of mirrored text.
+        for (property, value) in [
+            ("left", bounds.origin.x),
+            ("top", bounds.origin.y),
+            ("height", bounds.size.height),
+            ("line-height", bounds.size.height),
+        ] {
+            if let Err(error) = style.set_property(property, &format!("{}px", f32::from(value))) {
+                log::warn!("Failed to position IME mirror: {error:?}");
+            }
         }
     }
 
