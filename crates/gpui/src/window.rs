@@ -6158,11 +6158,14 @@ impl Window {
         let element_transformation = self.scaled_element_transformation();
         // The SVG's own transformation, which may be animated, sits between its sprite and
         // the element's coordinates, so clipping it is left to the window's content mask.
-        let local_content_mask = if animation.is_none() && transformation == TransformationMatrix::unit() {
-            self.snapped_local_content_mask()
-        } else {
-            ContentMask { bounds: final_bounds }
-        };
+        let local_content_mask =
+            if animation.is_none() && transformation == TransformationMatrix::unit() {
+                self.snapped_local_content_mask()
+            } else {
+                ContentMask {
+                    bounds: final_bounds,
+                }
+            };
         let sprite = MonochromeSprite {
             order: 0,
             animation: SpriteAnimationId::NONE,
