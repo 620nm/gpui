@@ -6256,23 +6256,33 @@ impl Window {
         self.invalidator.debug_assert_paint();
 
         let scale_factor = self.scale_factor();
-        let content_mask = self.window_content_mask();
-        let opacity = self.element_opacity();
-        let color: Background = color.into();
+        let color = color.into().opacity(self.element_opacity());
         let path = match &self.element_transformation {
-            Some(transformation) => path.transformed(&transformation.local_to_window),
-            None => path,
+            Some(transformation) => {
+                let matrix = self.scaled_element_transformation();
+                let local_mask = self.snapped_local_content_mask();
+                let mut window_mask = self.snapped_content_mask();
+                // Snapping the window clip outwards can extend it past the transformed
+                // local rectangle. The axis-aligned fast path clips only at the vertices.
+                if window_mask.corner_radii == Corners::default()
+                    && local_mask.corner_radii == Corners::default()
+                {
+                    window_mask.bounds = window_mask
+                        .bounds
+                        .intersect(&matrix.transform_bounds(local_mask.bounds));
+                }
+                PaintedPath::new_with_clip(
+                    path.transformed(&transformation.local_to_window),
+                    scale_factor,
+                    window_mask,
+                    color,
+                    matrix,
+                    local_mask,
+                )
+            }
+            None => PaintedPath::new(path, scale_factor, self.content_mask(), color),
         };
-        self.next_frame
-            .scene
-            .insert_primitive(PaintedPath::new_with_clip(
-                path,
-                scale_factor,
-                content_mask,
-                color.opacity(opacity),
-                self.scaled_element_transformation(),
-                self.content_mask().scale(scale_factor),
-            ));
+        self.next_frame.scene.insert_primitive(path);
     }
 
     /// Paint an underline into the scene for the next frame at the current z-index.
@@ -6772,8 +6782,7 @@ impl Window {
             bounds: self.snap_bounds(bounds),
             content_mask: self.snapped_content_mask(),
             transformation: self.scaled_element_transformation(),
-            // Snapping before the transform would magnify rounding errors at fractional scales.
-            local_content_mask: self.content_mask().scale(self.scale_factor()),
+            local_content_mask: self.snapped_local_content_mask(),
             opacity: self.element_opacity(),
             source,
         });
@@ -12797,13 +12806,13 @@ mod tests {
         test_paint_at_scales(cx, |window| {
             let matrix = TransformationMatrix {
                 rotation_scale: [[2., 0.], [0., 2.]],
-                translation: [40., 20.],
+                translation: [41., 21.],
             };
             let bounds = Bounds::new(point(px(10.), px(10.)), size(px(40.), px(40.)));
-            let destination = Bounds::new(point(px(60.), px(40.)), size(px(80.), px(80.)));
+            let destination = Bounds::new(point(px(61.), px(41.)), size(px(80.), px(80.)));
             let mask = ContentMask::rounded(bounds, Corners::all(px(12.)));
             let expected = window.snap_content_mask(ContentMask::new(destination));
-            let local_mask = mask.scale(window.scale_factor());
+            let local_mask = window.snap_content_mask(mask);
             let scaled_matrix = TransformationMatrix {
                 translation: matrix
                     .translation
@@ -12813,6 +12822,7 @@ mod tests {
             window.next_frame.scene.clear();
             window.with_element_transformation(Some(matrix), |window| {
                 window.with_content_mask(Some(mask), |window| {
+                    window.paint_quad(crate::fill(bounds, crate::red()));
                     let mut builder = crate::PathBuilder::fill();
                     builder.move_to(bounds.origin);
                     builder.line_to(bounds.top_right());
@@ -12833,11 +12843,13 @@ mod tests {
             let [surface] = scene.surfaces.as_slice() else {
                 panic!("expected one visible surface")
             };
-            assert_eq!(surface.bounds, expected.bounds);
+            assert_eq!(surface.bounds, window.snap_bounds(destination));
+            assert_eq!(scene.quads[0].content_mask, expected);
             assert_eq!(surface.content_mask, expected);
             assert_eq!(paints[0].content_mask, expected);
             assert_eq!(surface.transformation, scaled_matrix);
             assert_eq!(paints[0].transformation, scaled_matrix);
+            assert_eq!(scene.quads[0].local_content_mask, local_mask);
             assert_eq!(surface.local_content_mask, local_mask);
             assert_eq!(paints[0].local_content_mask, local_mask);
         });
