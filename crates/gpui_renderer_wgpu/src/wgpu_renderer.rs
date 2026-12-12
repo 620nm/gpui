@@ -1172,6 +1172,9 @@ impl WgpuRenderer {
                 self.failed_frame_count
             );
 
+            // A late error can come from an invalid depth texture whose size still matches.
+            core.depth_texture = None;
+
             // TBD. Does retrying more actually help?
             if self.failed_frame_count > 10 {
                 panic!("Too many consecutive GPU errors. Last error: {error}");
@@ -1466,7 +1469,7 @@ impl WgpuRendererCore {
             bytemuck::bytes_of(&globals),
         );
         self.prepare_texture_bind_groups(scene);
-        self.ensure_depth_texture(size);
+        self.ensure_depth_texture(size)?;
         let depth_view = &self
             .depth_texture
             .as_ref()
@@ -1628,40 +1631,59 @@ impl WgpuRendererCore {
         Ok(())
     }
 
-    fn ensure_depth_texture(&mut self, size: Size<DevicePixels>) {
+    fn ensure_depth_texture(&mut self, size: Size<DevicePixels>) -> Result<()> {
         let width = size.width.0 as u32;
         let height = size.height.0 as u32;
         if let Some(depth_texture) = &self.depth_texture
             && depth_texture.texture.width() == width
             && depth_texture.texture.height() == height
         {
-            return;
+            return Ok(());
         }
+
+        // Failed allocations still return a handle with the requested size. Caching
+        // it would break every subsequent frame at this size.
+        self.depth_texture = None;
+        let device = &self.resources().device;
+        let mut scopes = [
+            wgpu::ErrorFilter::Validation,
+            wgpu::ErrorFilter::Internal,
+            wgpu::ErrorFilter::OutOfMemory,
+        ]
+        .map(|filter| device.push_error_scope(filter));
         let usage = if self.transient_attachments {
             wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TRANSIENT_ATTACHMENT
         } else {
             wgpu::TextureUsages::RENDER_ATTACHMENT
         };
-        let texture = self
-            .resources()
-            .device
-            .create_texture(&wgpu::TextureDescriptor {
-                label: Some("depth_texture"),
-                size: wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: DEPTH_FORMAT,
-                usage,
-                view_formats: &[],
-                texture_binding_view_dimension: None,
-            });
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("depth_texture"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        scopes.reverse();
+        let results = scopes.map(|scope| scope.pop());
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        for result in results {
+            // Browser WebGPU can resolve a scope asynchronously. A later frame
+            // error also invalidates the cached texture without blocking here.
+            if let std::task::Poll::Ready(Some(error)) = std::pin::pin!(result).poll(&mut context) {
+                anyhow::bail!("failed to create a {width}x{height} depth texture: {error}");
+            }
+        }
         self.depth_texture = Some(DepthTexture { texture, view });
+        Ok(())
     }
 
     fn write_instances(
@@ -3179,6 +3201,27 @@ mod tests {
         }
 
         // Rejection must leave the renderer usable.
+        let image = renderer.render_scene_to_image(&Scene::default(), device_size(4, 4))?;
+        assert_eq!(image.dimensions(), (4, 4));
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn headless_renderer_does_not_keep_a_depth_texture_it_failed_to_create() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        renderer.render_scene(&Scene::default(), device_size(8, 8))?;
+        assert!(renderer.core.depth_texture.is_some());
+
+        let too_large = renderer.core.max_texture_size as i32 + 1;
+        let error = renderer
+            .core
+            .ensure_depth_texture(device_size(too_large, 8))
+            .expect_err("a depth texture above the device limit cannot be created");
+        assert!(error.to_string().contains("depth texture"), "{error}");
+        assert!(renderer.core.depth_texture.is_none());
+        renderer.check_gpu_errors()?;
+
         let image = renderer.render_scene_to_image(&Scene::default(), device_size(4, 4))?;
         assert_eq!(image.dimensions(), (4, 4));
         Ok(())
