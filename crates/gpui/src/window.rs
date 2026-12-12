@@ -952,6 +952,19 @@ pub struct ElementTransformation {
 }
 
 impl ElementTransformation {
+    fn clip_for_child(&self, mask: ContentMask<Pixels>) -> ContentMask<Pixels> {
+        // Only promote local corners when a child transform replaces the local mask.
+        // Otherwise the shader would apply the same antialiased edge twice.
+        let bounds = transform_bounds(&self.local_to_window, mask.bounds);
+        let [[xx, xy], [yx, yy]] = self.local_to_window.rotation_scale;
+        let transformed = if xy == 0. && yx == 0. && xx == yy && xx > 0. {
+            ContentMask::rounded(bounds, mask.corner_radii.map(|radius| *radius * xx))
+        } else {
+            ContentMask::new(bounds)
+        };
+        self.window_clip.intersect(&transformed)
+    }
+
     /// Where `position`, in window coordinates, lies in the coordinates the elements were
     /// laid out in, or `None` when the content masks outside the transformation hide it.
     pub fn window_to_local(&self, position: Point<Pixels>) -> Option<Point<Pixels>> {
@@ -5606,10 +5619,12 @@ impl Window {
             return f(self);
         };
 
-        let window_clip = self.window_content_mask();
-        let local_to_window = match &self.element_transformation {
-            Some(parent) => parent.local_to_window.compose(transformation),
-            None => transformation,
+        let (local_to_window, window_clip) = match &self.element_transformation {
+            Some(parent) => (
+                parent.local_to_window.compose(transformation),
+                parent.clip_for_child(self.content_mask()),
+            ),
+            None => (transformation, self.content_mask()),
         };
         let window_to_local = local_to_window.inverse();
         let local_mask = window_to_local
@@ -13684,6 +13699,56 @@ mod tests {
                 assert!(!hitbox.contains(&point(px(4.), px(4.))));
             },
         );
+    }
+
+    #[gpui::test]
+    fn nested_transform_preserves_intermediate_rounded_clip(cx: &mut TestAppContext) {
+        // Both parents place the clip at (25, 25). Moving the child up and left makes
+        // its background and hitbox cover the entire top-left arc.
+        for (parent, side, radius) in [
+            (Transformation::translate(point(px(25.), px(25.))), 100., 24.),
+            (Transformation::scale(size(0.5, 0.5)), 50., 12.),
+        ] {
+            draw_transformed(
+                cx,
+                move || {
+                    div()
+                        .absolute()
+                        .size(px(100.))
+                        .transform(parent)
+                        .child(
+                            div()
+                                .size(px(100.))
+                                .rounded(px(24.))
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .id("nested-child")
+                                        .size(px(100.))
+                                        .bg(crate::red())
+                                        .on_click(|_, _, _| {})
+                                        .transform(Transformation::translate(point(
+                                            px(-5.),
+                                            px(-5.),
+                                        ))),
+                                ),
+                        )
+                        .into_any_element()
+                },
+                |window, _| {
+                    let mask = window.rendered_frame.scene.quads[0].content_mask;
+                    assert_eq!(mask.bounds, scaled_bounds(25., 25., side, side, window));
+                    assert_eq!(
+                        mask.corner_radii,
+                        Corners::all(ScaledPixels(radius * window.scale_factor()))
+                    );
+
+                    let hitbox = transformed_hitbox(window);
+                    assert!(!hitbox.is_hovered_at(point(px(27.), px(27.)), window));
+                    assert!(hitbox.is_hovered_at(point(px(35.), px(35.)), window));
+                },
+            );
+        }
     }
 
     #[gpui::test]
