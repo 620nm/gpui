@@ -81,6 +81,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 - gpui_platform_linux: Keep the X11 candidate window anchored to the composition when the view scrolls or changes layout.
 - gpui: A second finger cancels a tap, pan, long press or touch drag. Gesture recognition resumes when all fingers lift.
 - gpui_platform_linux: Report window extents to assistive technology on Wayland and X11 and correct screen coordinates with X11 client-side decorations.
+- gpui_platform_linux: Apply Wayland input method deletions around the selection before inserting corrected text.
 - gpui_platform_linux: Keep the Wayland input method from intercepting keys when the focused window does not accept text input.
 - gpui: Fix the FreeBSD dispatcher build.
 - gpui_platform_apple: Shape characters a font lacks with the fonts it lists as fallbacks on macOS and iOS when the app added those fonts with `add_fonts`. Core Text looked fallback families up only among installed fonts and used a system font instead. ([#380](https://github.com/zed-industries/gpui/pull/380))
