@@ -627,6 +627,7 @@ impl Element for TextElement {
             && let Some(cursor) = prepaint.cursor.take()
         {
             window.paint_quad(cursor);
+            window.invalidate_character_coordinates();
         }
 
         self.input.update(cx, |input, _cx| {

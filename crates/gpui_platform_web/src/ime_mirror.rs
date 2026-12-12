@@ -19,7 +19,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use gpui::{Autocapitalize, TextInputAction, TextInputConfiguration};
+use gpui::{Autocapitalize, Bounds, Pixels, TextInputAction, TextInputConfiguration};
 use wasm_bindgen::JsCast;
 
 use crate::window::WebWindowInner;
@@ -188,6 +188,10 @@ impl ImeMirror {
             style.set_property("width", "1px").ok();
             style.set_property("height", "1px").ok();
             style.set_property("opacity", "0").ok();
+            // Both mirrors overlay the canvas at the caret.
+            style
+                .set_property("pointer-events", "none")
+                .map_err(|error| anyhow::anyhow!("Failed to disable IME hit testing: {error:?}"))?;
             // Android Chrome zooms the visual viewport onto a focused text input
             // whose font is smaller than 16px; with page zoom disabled the user
             // can never zoom back out, so keep the hidden IME input at 16px.
@@ -354,17 +358,26 @@ impl ImeMirror {
     /// it keeps receiving keyboard input, so without this, screen readers
     /// would only ever announce a text field.
     pub(crate) fn set_active_descendant(&self, element_id: Option<&str>) {
-        let element: &web_sys::Element = self.element.as_ref();
-        if element.get_attribute("aria-activedescendant").as_deref() == element_id {
-            return;
+        for element in self.elements() {
+            if element.get_attribute("aria-activedescendant").as_deref() == element_id {
+                continue;
+            }
+            let result = match element_id {
+                Some(element_id) => element.set_attribute("aria-activedescendant", element_id),
+                None => element.remove_attribute("aria-activedescendant"),
+            };
+            if let Err(error) = result {
+                log::warn!("Failed to set the active descendant: {error:?}");
+            }
         }
-        let result = match element_id {
-            Some(element_id) => element.set_attribute("aria-activedescendant", element_id),
-            None => element.remove_attribute("aria-activedescendant"),
-        };
-        if let Err(error) = result {
-            log::warn!("Failed to set the active descendant: {error:?}");
-        }
+    }
+
+    /// Whether `target` is one of the editable elements.
+    pub(crate) fn is_element(&self, target: &web_sys::EventTarget) -> bool {
+        self.elements().into_iter().any(|element| {
+            let element: &web_sys::EventTarget = element.as_ref();
+            element == target
+        })
     }
 
     pub(crate) fn set_virtual_keyboard_enabled(&self, enabled: bool) {
@@ -373,6 +386,28 @@ impl ImeMirror {
                 element.set_attribute("inputmode", if enabled { "text" } else { "none" })
             {
                 log::warn!("Failed to configure input mode: {error:?}");
+            }
+        }
+    }
+
+    /// Moves the element to the caret, given in layout-viewport CSS pixels,
+    /// since browsers anchor IME candidate windows to the focused element's
+    /// caret. One line of the element's text fills its height, so its caret
+    /// lines up with the given bounds however the element has scrolled its
+    /// own text.
+    pub(crate) fn set_caret_bounds(&self, bounds: Bounds<Pixels>) {
+        for element in self.elements() {
+            let style = element.style();
+            for (property, value) in [
+                ("left", bounds.origin.x),
+                ("top", bounds.origin.y),
+                ("height", bounds.size.height),
+                ("line-height", bounds.size.height),
+            ] {
+                if let Err(error) = style.set_property(property, &format!("{}px", f32::from(value)))
+                {
+                    log::warn!("Failed to position IME mirror: {error:?}");
+                }
             }
         }
     }
