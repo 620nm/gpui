@@ -480,6 +480,12 @@ impl TestAppContext {
             .simulate_system_notification_response(response);
     }
 
+    /// Returns how many times the window has sent bounds to its accessibility adapter,
+    /// including the initial update when the window opened.
+    pub fn a11y_window_bounds_updates(&self, window: AnyWindowHandle) -> usize {
+        self.test_window(window).a11y_window_bounds_updates()
+    }
+
     /// Simulates the user resizing the window to the new size.
     pub fn simulate_window_resize(&self, window_handle: AnyWindowHandle, size: Size<Pixels>) {
         self.test_window(window_handle).simulate_resize(size);
