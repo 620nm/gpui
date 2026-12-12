@@ -329,7 +329,9 @@ mod tests {
 
     #[gpui::test]
     fn text_input_configuration_and_focus_state_are_forwarded_on_change(cx: &mut TestAppContext) {
+        assert!(!TextInputConfiguration::default().secret);
         let custom = TextInputConfiguration {
+            secret: true,
             autocorrect: true,
             input_action: TextInputAction::Send,
             ..Default::default()
