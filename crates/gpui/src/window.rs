@@ -5879,6 +5879,7 @@ impl Window {
                 order: 0,
                 pad: 0,
                 grayscale: false.into(),
+                tint: crate::white(),
                 bounds,
                 corner_radii: Default::default(),
                 content_mask: state.content_mask,
@@ -5976,14 +5977,14 @@ impl Window {
         Ok(())
     }
 
-    /// Paint an image into the scene for the next frame at the current z-index.
-    /// This method will panic if the frame_index is not valid
-    ///
-    /// This method should only be called as part of the paint phase of element drawing.
     /// Paint an image into `bounds`, positioning and scaling it according to `image_bounds`.
     ///
     /// The visible region rendered is `bounds.intersect(&image_bounds)`, with `corner_radii`
-    /// applied to `bounds`.
+    /// applied to `bounds`. After optional grayscale conversion, `tint` multiplies the image's
+    /// sRGB channels and alpha. Pass `None` to draw without a tint. Different tints of the
+    /// same frame share one atlas tile.
+    ///
+    /// Call during paint. Panics if `frame_index` is invalid.
     pub fn paint_image(
         &mut self,
         bounds: Bounds<Pixels>,
@@ -5992,6 +5993,7 @@ impl Window {
         data: Arc<RenderImage>,
         frame_index: usize,
         grayscale: bool,
+        tint: Option<Hsla>,
     ) -> Result<()> {
         self.invalidator.debug_assert_paint();
 
@@ -6089,6 +6091,7 @@ impl Window {
             order: 0,
             pad: 0,
             grayscale: grayscale.into(),
+            tint: tint.unwrap_or_else(crate::white),
             bounds: visible_bounds_snapped,
             content_mask,
             corner_radii,
@@ -12104,6 +12107,34 @@ mod tests {
     }
 
     #[gpui::test]
+    fn image_tint_is_per_draw_and_reuses_the_atlas_tile(cx: &mut TestAppContext) {
+        let image = make_test_render_image(1, 8, 8);
+        test_paint_at_scales(cx, move |window| {
+            let bounds = Bounds::new(Point::default(), size(px(8.), px(8.)));
+            window.next_frame.scene.clear();
+            for tint in [Some(crate::red()), None] {
+                window
+                    .paint_image(
+                        bounds,
+                        bounds,
+                        Corners::default(),
+                        image.clone(),
+                        0,
+                        false,
+                        tint,
+                    )
+                    .unwrap();
+            }
+            let [tinted, original] = window.next_frame.scene.polychrome_sprites.as_slice() else {
+                panic!("expected two draws of the same image");
+            };
+            assert_eq!(tinted.tint, crate::red());
+            assert_eq!(original.tint, crate::white());
+            assert_eq!(tinted.tile, original.tile);
+        });
+    }
+
+    #[gpui::test]
     fn test_large_animated_image_evicts_inactive_frames(cx: &mut TestAppContext) {
         let animation = make_test_render_image(3, 16, 16);
         let animation_id = animation.id;
@@ -12467,6 +12498,7 @@ mod tests {
                                         image,
                                         frame_index,
                                         false,
+                                        None,
                                     )
                                     .unwrap();
                             },
@@ -12495,7 +12527,15 @@ mod tests {
                         |_, _, _| {},
                         move |bounds, _, window, _| {
                             window
-                                .paint_image(bounds, bounds, Corners::default(), image, 0, false)
+                                .paint_image(
+                                    bounds,
+                                    bounds,
+                                    Corners::default(),
+                                    image,
+                                    0,
+                                    false,
+                                    None,
+                                )
                                 .unwrap();
                         },
                     )
