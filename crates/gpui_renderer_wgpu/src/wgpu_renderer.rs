@@ -262,7 +262,7 @@ pub struct WgpuRenderer {
     max_texture_size: u32,
     is_bgr: bool,
     failed_frame_count: u32,
-    frame_failure_logged: bool,
+    failed_render_attempts: u32,
     device_errors: Arc<DeviceErrorState>,
     observed_error_generation: u64,
     last_surface_error: Option<String>,
@@ -574,7 +574,7 @@ impl WgpuRenderer {
             max_texture_size,
             is_bgr: false,
             failed_frame_count: 0,
-            frame_failure_logged: false,
+            failed_render_attempts: 0,
             device_errors: Arc::clone(context.errors()),
             observed_error_generation: 0,
             last_surface_error: None,
@@ -1196,10 +1196,12 @@ impl WgpuRenderer {
                 // Textures must be destroyed before the surface can be reconfigured.
                 drop(frame);
                 surface.configure(&core.resources.device, &self.surface_config);
+                self.needs_redraw = true;
                 return false;
             }
             wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
                 surface.configure(&core.resources.device, &self.surface_config);
+                self.needs_redraw = true;
                 return false;
             }
             wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
@@ -1207,6 +1209,7 @@ impl WgpuRenderer {
             }
             wgpu::CurrentSurfaceTexture::Validation => {
                 self.last_surface_error = Some("Surface texture validation error".to_string());
+                self.needs_redraw = true;
                 return false;
             }
         };
@@ -1225,14 +1228,19 @@ impl WgpuRenderer {
             core.render_frame(scene, &frame_view, size, wgpu::Color::TRANSPARENT, None)
         {
             // Repeated retries of a persistent GPU failure can flood the log.
-            if !self.frame_failure_logged {
+            if self.failed_render_attempts == 0 {
                 log::error!("{error:#}");
-                self.frame_failure_logged = true;
             }
+            self.failed_render_attempts = self.failed_render_attempts.saturating_add(1);
             self.needs_redraw = true;
             return false;
         }
-        self.frame_failure_logged = false;
+        if self.failed_render_attempts > 0 {
+            log::info!(
+                "rendered a frame again after {} failed attempts",
+                std::mem::take(&mut self.failed_render_attempts)
+            );
+        }
 
         core.resources.queue.present(frame);
         #[cfg(not(target_family = "wasm"))]
@@ -2258,8 +2266,8 @@ impl WgpuRenderer {
         self.device_errors.device_lost()
     }
 
-    /// Returns true if GPU state was cleared or a frame could not be rendered.
-    /// Calling this method clears the flag.
+    /// Returns true if GPU state was cleared or a frame could not be rendered
+    /// or presented. Calling this method clears the flag.
     pub fn needs_redraw(&mut self) -> bool {
         std::mem::take(&mut self.needs_redraw)
     }
