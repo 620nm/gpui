@@ -39,6 +39,8 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Breaking changes
 
+- gpui: Use `TextSystem::remove_fonts` to unload added families and restore platform fonts. Custom text backends must implement `PlatformTextSystem::remove_fonts` and keep previously issued font IDs safe to use.
+
 - gpui: `TextSystem::add_fonts` and `PlatformTextSystem::add_fonts` return `Result<AddedFonts>`. Match `Ok(_)` to ignore the report. Custom backends can return `AddedFonts::NotReported`. On Linux, FreeBSD and the web, added faces take precedence over installed families of the same name.
 
 - gpui: Remove screen capture. The `screen-capture` feature of `gpui`, `gpui_platform`, `gpui_platform_macos`, `gpui_platform_windows` and `gpui_platform_linux` is gone, along with `App::screen_capture_sources`, `App::is_screen_capture_supported`, `ScreenCaptureSource`, `ScreenCaptureStream`, `ScreenCaptureFrame`, `SourceMetadata`, `TestScreenCaptureSource`, `TestScreenCaptureStream` and `TestAppContext::set_screen_capture_sources`. Nothing else in GPUI depended on it. Applications that share screens should capture with ScreenCaptureKit on macOS and a capture library such as `scap` or `windows-capture` elsewhere; [zed-industries/zed#68151](https://github.com/zed-industries/zed/pull/68151) moves GPUI's implementation into Zed as an example. `gpui::surface()` still draws a `CVPixelBuffer` on macOS. ([#401](https://github.com/zed-industries/gpui/pull/401))
