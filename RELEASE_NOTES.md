@@ -79,6 +79,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 ### Fixed
 
 - gpui_platform_linux: Preserve rapid X11 key releases and suppress only adjacent legacy repeat pairs.
+- gpui_platform_web: Deliver key and modifier releases after focus moves elsewhere on the page, including physical positions for keys pressed in GPUI.
 - gpui_platform_linux: Report repeated key presses through `KeyDownEvent::is_held` on X11 and forget held keys on focus loss.
 - gpui_platform_linux: Apply incremental XIM edits and position the caret or selected clause within composed text on X11.
 - gpui_platform_linux: Remove leftover marked text when an X11 input method cancels composition.
