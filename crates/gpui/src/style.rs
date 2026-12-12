@@ -1344,6 +1344,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn move_cursor_is_distinct_from_grabbing() {
+        let movable = crate::div().cursor_move().style().mouse_cursor;
+        let dragging = crate::div().cursor_grabbing().style().mouse_cursor;
+        assert_eq!(dragging, Some(CursorStyle::ClosedHand));
+        assert!(movable.is_some());
+        assert_ne!(movable, dragging);
+    }
+
+    #[test]
     fn test_basic_highlight_style_combination() {
         let style_a = HighlightStyle::default();
         let style_b = HighlightStyle::default();
