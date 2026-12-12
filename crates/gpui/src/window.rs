@@ -6267,9 +6267,20 @@ impl Window {
                 if window_mask.corner_radii == Corners::default()
                     && local_mask.corner_radii == Corners::default()
                 {
-                    window_mask.bounds = window_mask
+                    let mut clip = window_mask
                         .bounds
                         .intersect(&matrix.transform_bounds(local_mask.bounds));
+                    let [[xx, xy], [yx, yy]] = matrix.rotation_scale;
+                    if xx > 0. && yy > 0. && xy == 0. && yx == 0. && !clip.is_empty() {
+                        // Rasterization excludes the right and bottom edges. The local mask
+                        // includes centers on those edges, so 16.5 must cover pixel 16.
+                        let end = clip
+                            .bottom_right()
+                            .map(|edge| edge.round())
+                            .max(&clip.origin);
+                        clip = Bounds::from_corners(clip.origin, end);
+                    }
+                    window_mask.bounds = clip;
                 }
                 PaintedPath::new_with_clip(
                     path.transformed(&transformation.local_to_window),
