@@ -39,7 +39,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Breaking changes
 
-- gpui: `Window::paint_image` takes a final `Option<Hsla>` to multiply the image color and alpha. Pass `None` for unchanged colors and set `tint: gpui::white()` in existing `PolychromeSprite` literals.
+- gpui: `Window::paint_image` takes a final `Option<Hsla>` to multiply the image color and alpha. Pass `None` for untinted images and set `tint: gpui::white()` in existing `PolychromeSprite` literals. With `None` and opacity below 1, the order of alpha multiplication on the general shader path can change the result by one unit in the last place.
 - gpui: Paths and surfaces now respect rotated and non-uniformly scaled clips. For untransformed `PathPaint`, `PaintSurface` and Metal `SurfaceBounds` literals, set `transformation` to `TransformationMatrix::unit()` and `local_content_mask` to `ContentMask::default()`.
 - gpui: Add `CursorStyle::Move` for `cursor_move()`. Handle the new variant in exhaustive matches and use `cursor_grabbing()` for a closed hand.
 - gpui: Add `physical_key` to `KeyDownEvent` and `KeyUpEvent`. Pass `None` when constructing events without a known keyboard position.

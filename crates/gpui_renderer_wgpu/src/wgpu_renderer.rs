@@ -4289,7 +4289,73 @@ mod tests {
         assert_eq!(std::mem::size_of::<Underline>(), 34 * 4);
         assert_eq!(std::mem::size_of::<MonochromeSprite>(), 40 * 4);
         assert_eq!(std::mem::size_of::<SubpixelSprite>(), 40 * 4);
-        assert_eq!(std::mem::size_of::<PolychromeSprite>(), 46 * 4);
+    }
+
+    #[test]
+    fn webgl_polychrome_sprite_layout_matches_fixed_decoder() {
+        use naga::{BinaryOperator, Expression, Literal, TypeInner};
+        use std::mem::{offset_of, size_of};
+
+        let module = naga::front::wgsl::parse_str(WEBGL_SHADERS).unwrap();
+        let (_, decoder) = module
+            .functions
+            .iter()
+            .find(|(_, function)| function.name.as_deref() == Some("load_poly_sprite"))
+            .unwrap();
+
+        // Check the actual instance_id * stride expression, in 32-bit words.
+        let stride = decoder.expressions.iter().find_map(|(_, expression)| {
+            let Expression::Binary {
+                op: BinaryOperator::Multiply,
+                left,
+                right,
+            } = expression
+            else {
+                return None;
+            };
+            match (&decoder.expressions[*left], &decoder.expressions[*right]) {
+                (Expression::FunctionArgument(0), Expression::Literal(Literal::U32(words))) => {
+                    Some(*words as usize)
+                }
+                _ => None,
+            }
+        });
+        assert_eq!(
+            stride,
+            Some(size_of::<PolychromeSprite>() / size_of::<u32>())
+        );
+
+        // Naga accepts a swap of same-typed fields. Compare their names and byte offsets too.
+        let result = &module.types[decoder.result.as_ref().unwrap().ty];
+        let TypeInner::Struct { members, .. } = &result.inner else {
+            panic!("load_poly_sprite must return a sprite");
+        };
+        let layout: Vec<_> = members
+            .iter()
+            .map(|field| (field.name.as_deref().unwrap(), field.offset as usize))
+            .collect();
+        assert_eq!(
+            layout,
+            [
+                ("order", offset_of!(PolychromeSprite, order)),
+                ("pad", offset_of!(PolychromeSprite, pad)),
+                ("tile", offset_of!(PolychromeSprite, tile)),
+                ("grayscale", offset_of!(PolychromeSprite, grayscale)),
+                ("opacity", offset_of!(PolychromeSprite, opacity)),
+                ("tint", offset_of!(PolychromeSprite, tint)),
+                ("bounds", offset_of!(PolychromeSprite, bounds)),
+                ("content_mask", offset_of!(PolychromeSprite, content_mask)),
+                ("corner_radii", offset_of!(PolychromeSprite, corner_radii)),
+                (
+                    "transformation",
+                    offset_of!(PolychromeSprite, transformation)
+                ),
+                (
+                    "local_content_mask",
+                    offset_of!(PolychromeSprite, local_content_mask)
+                ),
+            ]
+        );
     }
 
     #[test]
