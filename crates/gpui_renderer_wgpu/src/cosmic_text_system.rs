@@ -487,7 +487,11 @@ impl CosmicTextSystemState {
             let Some(loaded) = slot else { continue };
             let previous = loaded.font.id();
             if let Some(&restored) = restored_ids.get(&previous) {
-                let weight = if loaded.variable { loaded.weight } else { Weight::NORMAL };
+                let weight = if loaded.variable {
+                    loaded.weight
+                } else {
+                    Weight::NORMAL
+                };
                 if let Some(font) = self.font_system.get_font(restored, weight) {
                     loaded.font = font;
                     continue;
@@ -1766,10 +1770,15 @@ mod tests {
     #[test]
     fn restoring_system_faces_reuses_loaded_fonts() -> Result<()> {
         let fonts = CosmicTextSystem::new_without_system_fonts("Lilex");
-        fonts.0.write().font_system.db_mut().load_font_file(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../assets/fonts/lilex/Lilex-Bold.ttf"
-        ))?;
+        fonts
+            .0
+            .write()
+            .font_system
+            .db_mut()
+            .load_font_file(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../assets/fonts/lilex/Lilex-Bold.ttf"
+            ))?;
         let family = gpui::font("Lilex");
         let system_id = fonts.font_id(&family)?;
         for _ in 0..3 {

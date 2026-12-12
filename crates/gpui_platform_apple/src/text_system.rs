@@ -358,21 +358,33 @@ impl AppleTextSystemState {
             }
         }
         self.memory_source.add_fonts(handles.into_iter())?;
-        let families = faces.iter().map(|face| face.family.as_str()).collect::<FxHashSet<_>>();
+        let families = faces
+            .iter()
+            .map(|face| face.family.as_str())
+            .collect::<FxHashSet<_>>();
         self.font_selections.clear();
         self.font_ids_by_font_key.retain(|key, _| {
-            !families.contains(gpui::font_name_with_fallbacks(&key.font_family, ".AppleSystemUIFont"))
-                && !key.font_fallbacks.as_ref().is_some_and(|fallbacks| {
-                    fallbacks.fallback_list().iter().any(|name| families.contains(name.as_str()))
-                })
+            !families.contains(gpui::font_name_with_fallbacks(
+                &key.font_family,
+                ".AppleSystemUIFont",
+            )) && !key.font_fallbacks.as_ref().is_some_and(|fallbacks| {
+                fallbacks
+                    .fallback_list()
+                    .iter()
+                    .any(|name| families.contains(name.as_str()))
+            })
         });
         // A cascade can encounter an added face before it is selected as a primary.
         self.font_ids_by_postscript_name.retain(|_, id| {
-            self.fonts.get(id.0).and_then(Option::as_ref)
+            self.fonts
+                .get(id.0)
+                .and_then(Option::as_ref)
                 .is_some_and(|font| !families.contains(font.family_name().as_str()))
         });
         for family in families {
-            self.font_ids_by_added_family.entry(family.to_owned()).or_default();
+            self.font_ids_by_added_family
+                .entry(family.to_owned())
+                .or_default();
         }
         self.added_faces.extend(faces);
         Ok(())
@@ -548,7 +560,8 @@ impl AppleTextSystemState {
                     }
                 }
             }
-            self.font_ids_by_postscript_name.insert(postscript_name, font_id);
+            self.font_ids_by_postscript_name
+                .insert(postscript_name, font_id);
             self.has_color_glyphs.push(has_color_glyphs(&font));
             self.fonts.push(Some(font));
         }
@@ -569,8 +582,12 @@ impl AppleTextSystemState {
             *font_id
         } else {
             let font_id = FontId(self.fonts.len());
-            self.font_ids_by_postscript_name.insert(postscript_name, font_id);
-            if let Some(ids) = self.font_ids_by_added_family.get_mut(&requested_font.family_name()) {
+            self.font_ids_by_postscript_name
+                .insert(postscript_name, font_id);
+            if let Some(ids) = self
+                .font_ids_by_added_family
+                .get_mut(&requested_font.family_name())
+            {
                 ids.insert(font_id);
             }
             let font =

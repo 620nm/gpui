@@ -2234,7 +2234,10 @@ mod tests {
         let state = fonts.state.read();
         // SAFETY: The state owns the selected face for the duration of the call.
         let weight = unsafe { state.fonts[bold.0].font_face.GetWeight() };
-        assert_eq!(weight, windows::Win32::Graphics::DirectWrite::DWRITE_FONT_WEIGHT_BOLD);
+        assert_eq!(
+            weight,
+            windows::Win32::Graphics::DirectWrite::DWRITE_FONT_WEIGHT_BOLD
+        );
         Ok(())
     }
 
