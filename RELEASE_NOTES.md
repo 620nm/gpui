@@ -92,6 +92,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 - gpui_platform_web: Position desktop IME candidate windows at the reported caret without intercepting clicks on the canvas.
 - gpui_platform_web: Refresh the hidden IME text when an editable input loses focus so the keyboard no longer sees stale text.
 - gpui_platform_web: Preserve fractional pointer coordinates for hit testing and touch predictions.
+- gpui_platform_linux: Retry failed Wayland renders with increasing delays so windows recover without waiting for another resize.
 - gpui_renderer_wgpu: Recover when the GPU fails to allocate a depth texture so a window can draw again without another resize.
 - gpui: Fix the FreeBSD dispatcher build.
 - gpui_platform_apple: Shape characters a font lacks with the fonts it lists as fallbacks on macOS and iOS when the app added those fonts with `add_fonts`. Core Text looked fallback families up only among installed fonts and used a system font instead. ([#380](https://github.com/zed-industries/gpui/pull/380))
