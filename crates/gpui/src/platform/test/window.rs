@@ -20,6 +20,7 @@ use std::{
 
 pub(crate) struct TestWindowState {
     a11y_callbacks: Option<crate::A11yCallbacks>,
+    a11y_window_bounds_updates: usize,
     pub(crate) bounds: Bounds<Pixels>,
     pub(crate) handle: AnyWindowHandle,
     display: Rc<dyn PlatformDisplay>,
@@ -91,6 +92,11 @@ impl HasDisplayHandle for TestWindow {
 }
 
 impl TestWindow {
+    /// How many times the window has sent bounds to its accessibility adapter.
+    pub fn a11y_window_bounds_updates(&self) -> usize {
+        self.0.lock().a11y_window_bounds_updates
+    }
+
     #[cfg(feature = "bench-support")]
     pub(crate) fn take_gpu_stats(&self) -> anyhow::Result<crate::GpuStats> {
         match self.0.lock().renderer.as_mut() {
@@ -121,6 +127,7 @@ impl TestWindow {
         };
         Self(Rc::new(Mutex::new(TestWindowState {
             a11y_callbacks: None,
+            a11y_window_bounds_updates: 0,
             bounds: params.window_bounds.get_bounds(),
             display,
             platform,
@@ -400,6 +407,10 @@ impl TestWindow {
 }
 
 impl PlatformWindow for TestWindow {
+    fn a11y_update_window_bounds(&self) {
+        self.0.lock().a11y_window_bounds_updates += 1;
+    }
+
     fn a11y_init(&self, callbacks: crate::A11yCallbacks) {
         self.0.lock().a11y_callbacks = Some(callbacks);
     }
