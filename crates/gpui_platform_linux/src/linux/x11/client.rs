@@ -698,30 +698,10 @@ impl X11Client {
     ) -> Result<(), EventHandlerError> {
         let detectable_auto_repeat = self.0.borrow().detectable_auto_repeat;
         loop {
-            let mut events = Vec::new();
-            let mut windows_to_refresh = FxHashSet::default();
-
-            // event handlers for new keyboard / remapping refresh the state without using event
-            // details, this deduplicates them.
-            let mut last_keymap_change_event: Option<Event> = None;
-
+            let mut batch = X11EventBatch::default();
             loop {
                 match xcb_connection.poll_for_event() {
-                    Ok(Some(event)) => match event {
-                        Event::Expose(expose_event) => {
-                            windows_to_refresh.insert(expose_event.window);
-                        }
-                        Event::KeyPress(_) | Event::KeyRelease(_) => {
-                            if let Some(keymap_change) = last_keymap_change_event.take() {
-                                events.push(keymap_change);
-                            }
-                            push_key_event(&mut events, event, detectable_auto_repeat);
-                        }
-                        Event::XkbNewKeyboardNotify(_) | Event::XkbMapNotify(_) => {
-                            last_keymap_change_event = Some(event);
-                        }
-                        _ => events.push(event),
-                    },
+                    Ok(Some(event)) => batch.push(event, detectable_auto_repeat),
                     Ok(None) => {
                         break;
                     }
@@ -736,10 +716,7 @@ impl X11Client {
                 }
             }
 
-            if let Some(keymap_change_event) = last_keymap_change_event.take() {
-                events.push(keymap_change_event);
-            }
-
+            let (events, windows_to_refresh) = batch.finish();
             if events.is_empty() && windows_to_refresh.is_empty() {
                 break;
             }
@@ -2939,20 +2916,58 @@ fn valid_scale_factor(scale_factor: f32) -> bool {
     scale_factor.is_sign_positive() && scale_factor.is_normal()
 }
 
-fn push_key_event(events: &mut Vec<Event>, event: Event, detectable_auto_repeat: bool) {
-    // Legacy X11 repeat sends a release/press pair. With detectable repeat every release
-    // is real, even when the same key is pressed again in the same batch.
-    if !detectable_auto_repeat
-        && let Event::KeyPress(press) = &event
-        // The server writes the fake release right before the repeat press, so a release
-        // separated from the press by any other event is real.
-        && let Some(Event::KeyRelease(release)) = events.last()
-        && release.detail == press.detail
-        && press.time.saturating_sub(release.time) <= 20
-    {
-        events.pop();
+#[derive(Default)]
+struct X11EventBatch {
+    events: Vec<Event>,
+    windows_to_refresh: FxHashSet<xproto::Window>,
+    keymap_change: Option<Event>,
+    last_was_release: bool,
+}
+
+impl X11EventBatch {
+    fn push(&mut self, event: Event, detectable_auto_repeat: bool) {
+        // Coalescing exposes must not turn two separate keystrokes into a repeat pair.
+        let after_release = std::mem::replace(
+            &mut self.last_was_release,
+            matches!(event, Event::KeyRelease(_)),
+        );
+        match event {
+            Event::Expose(expose) => {
+                self.windows_to_refresh.insert(expose.window);
+            }
+            Event::XkbNewKeyboardNotify(_) | Event::XkbMapNotify(_) => {
+                // Both notifications reload the keymap without using the event details.
+                self.keymap_change = Some(event);
+            }
+            Event::KeyPress(_) | Event::KeyRelease(_) => {
+                self.flush_keymap_change();
+                // With detectable repeat every release is real. Legacy servers send a
+                // synthetic release immediately before the corresponding repeat press.
+                if !detectable_auto_repeat
+                    && after_release
+                    && let Event::KeyPress(press) = &event
+                    && let Some(Event::KeyRelease(release)) = self.events.last()
+                    && release.detail == press.detail
+                    && press.time.saturating_sub(release.time) <= 20
+                {
+                    self.events.pop();
+                }
+                self.events.push(event);
+            }
+            _ => self.events.push(event),
+        }
     }
-    events.push(event);
+
+    fn flush_keymap_change(&mut self) {
+        if let Some(change) = self.keymap_change.take() {
+            self.events.push(change);
+        }
+    }
+
+    fn finish(mut self) -> (Vec<Event>, FxHashSet<xproto::Window>) {
+        self.flush_keymap_change();
+        (self.events, self.windows_to_refresh)
+    }
 }
 
 #[inline]
@@ -3071,6 +3086,16 @@ mod tests {
                 vec![("release", 38), ("release", 39), ("press", 38)],
             ),
             (
+                "legacy repeat keeps a release across a coalesced expose event",
+                false,
+                vec![
+                    release(38, 100),
+                    Event::Expose(Default::default()),
+                    press(38, 105),
+                ],
+                vec![("release", 38), ("press", 38)],
+            ),
+            (
                 "legacy repeat keeps a release before a keymap change",
                 false,
                 vec![release(38, 100), keymap_change(), press(38, 100)],
@@ -3079,14 +3104,11 @@ mod tests {
         ];
 
         for (name, detectable_auto_repeat, input, expected) in cases {
-            let mut events = Vec::new();
+            let mut batch = X11EventBatch::default();
             for event in input {
-                if matches!(event, Event::KeyPress(_) | Event::KeyRelease(_)) {
-                    push_key_event(&mut events, event, detectable_auto_repeat);
-                } else {
-                    events.push(event);
-                }
+                batch.push(event, detectable_auto_repeat);
             }
+            let (events, _) = batch.finish();
             assert_eq!(summarize(&events), expected, "{name}");
         }
     }
