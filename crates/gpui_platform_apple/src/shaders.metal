@@ -68,6 +68,9 @@ float content_mask_alpha(float2 point, ContentMask_ScaledPixels mask);
 float content_mask_alpha_transformed(float2 window_position,
                                      ContentMask_ScaledPixels mask,
                                      TransformationMatrix transformation);
+float window_space_mask_alpha(float2 position, ContentMask_ScaledPixels mask,
+                              ContentMask_ScaledPixels local_mask,
+                              TransformationMatrix transformation);
 
 struct QuadFragmentInput {
   uint quad_id [[flat]];
@@ -1003,10 +1006,12 @@ vertex PathTileFragmentInput path_tile_vertex(
       float2((vertex_id & 1u) != 0u ? bottom_right.x : top_left.x,
              (vertex_id & 2u) != 0u ? bottom_right.y : top_left.y);
 
-  bool unrounded_mask = !has_rounded_corners(paint.content_mask.corner_radii);
+  bool simple_mask =
+      !is_transformed(paint.transformation) &&
+      !has_rounded_corners(paint.content_mask.corner_radii);
   return PathTileFragmentInput{
       to_device_position_impl(position, viewport_size),
-      tile_id | (unrounded_mask ? SIMPLE_PRIMITIVE_FLAG : 0u),
+      tile_id | (simple_mask ? SIMPLE_PRIMITIVE_FLAG : 0u),
       float4(tile.curves_top_left.x, tile.curves_top_left.y,
              tile.curves_bottom_right.x, tile.curves_bottom_right.y),
       prepare_background(paint.color)};
@@ -1086,19 +1091,21 @@ fragment float4 path_tile_fragment(
     constant PathCurve *curves [[buffer(PathTileInputIndex_Curves)]],
     constant PathPaint *paints [[buffer(PathTileInputIndex_Paints)]]) {
   float2 center = floor(input.position.xy) + 0.5;
-  bool unrounded_mask = (input.tile_id & SIMPLE_PRIMITIVE_FLAG) != 0u;
+  bool simple_mask = (input.tile_id & SIMPLE_PRIMITIVE_FLAG) != 0u;
   bool outside_curves =
       input.background.tag == 0u &&
       (any(center < input.curve_box.xy) || any(center > input.curve_box.zw));
-  if (unrounded_mask && outside_curves) {
+  if (simple_mask && outside_curves) {
     return input.background.color0;
   }
   PathTile tile = tiles[input.tile_id & ~SIMPLE_PRIMITIVE_FLAG];
   PathPaint paint = paints[tile.paint];
   float mask_alpha = 1.0;
-  if (!unrounded_mask) {
-    mask_alpha = content_mask_alpha(input.position.xy, paint.content_mask);
-    if (mask_alpha == 0.0) {
+  if (!simple_mask) {
+    mask_alpha = window_space_mask_alpha(input.position.xy, paint.content_mask,
+                                         paint.local_content_mask,
+                                         paint.transformation);
+    if (!(mask_alpha > 0.0)) {
       return float4(0.0);
     }
   }
@@ -1193,9 +1200,16 @@ fragment float4 surface_fragment(SurfaceFragmentInput input [[stage_in]],
       y_texture.sample(texture_sampler, input.texture_position).r,
       cb_cr_texture.sample(texture_sampler, input.texture_position).rg, 1.0);
 
+  SurfaceBounds surface = surfaces[input.surface_id];
+  float mask_alpha = window_space_mask_alpha(
+      input.position.xy, surface.content_mask, surface.local_content_mask,
+      surface.transformation);
+  if (!(mask_alpha > 0.0)) {
+    return float4(0.0);
+  }
+
   float4 color = ycbcrToRGBTransform * ycbcr;
-  color.a *= content_mask_alpha(input.position.xy,
-                                surfaces[input.surface_id].content_mask);
+  color.a *= mask_alpha;
   return color;
 }
 
@@ -1738,4 +1752,25 @@ float content_mask_alpha_transformed(float2 window_position,
     return 0.0;
   }
   return saturate(0.5 - local_sdf / grad_len);
+}
+
+// Paths and surfaces are clipped to the window rectangle in the vertex stage.
+// Only their local clip needs to be mapped back through the element transform.
+float window_space_mask_alpha(float2 position, ContentMask_ScaledPixels mask,
+                              ContentMask_ScaledPixels local_mask,
+                              TransformationMatrix transformation) {
+  float alpha = content_mask_alpha(position, mask);
+  if (!is_transformed(transformation)) {
+    return alpha;
+  }
+  if (has_rounded_corners(local_mask.corner_radii)) {
+    return alpha * content_mask_alpha_transformed(position, local_mask,
+                                                  transformation);
+  }
+  float2 local_position = untransform_position(position, transformation);
+  if (any(distance_from_clip_rect_impl(local_position, local_mask.bounds) <
+          float4(0.0))) {
+    return 0.0;
+  }
+  return alpha;
 }

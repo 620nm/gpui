@@ -3,7 +3,7 @@ use anyhow::{Context as _, Result};
 use block2::RcBlock;
 use gpui::{
     AtlasTextureId, Bounds, ContentMask, DevicePixels, PaintSurface, PaintedPath, PrimitiveBatch,
-    ScaledPixels, Scene, Size, quad_depth, quad_depth_scale, size,
+    ScaledPixels, Scene, Size, TransformationMatrix, quad_depth, quad_depth_scale, size,
 };
 #[cfg(any(test, feature = "headless-renderer"))]
 use image::RgbaImage;
@@ -1478,11 +1478,15 @@ fn write_instances(scene: &Scene, writer: &mut InstanceBufferWriter) -> Result<I
         surfaces: writer.write_iter(scene.surfaces.iter().map(|surface| SurfaceBounds {
             bounds: surface.bounds,
             content_mask: surface.content_mask,
+            transformation: surface.transformation,
+            local_content_mask: surface.local_content_mask,
         }))?,
         native_views: writer.write_iter(scene.native_views.iter().map(|native_view| {
             SurfaceBounds {
                 bounds: native_view.bounds,
                 content_mask: native_view.content_mask,
+                transformation: TransformationMatrix::unit(),
+                local_content_mask: native_view.content_mask,
             }
         }))?,
     })
@@ -1676,6 +1680,8 @@ enum PathTileInputIndex {
 pub struct SurfaceBounds {
     pub bounds: Bounds<ScaledPixels>,
     pub content_mask: ContentMask<ScaledPixels>,
+    pub transformation: TransformationMatrix,
+    pub local_content_mask: ContentMask<ScaledPixels>,
 }
 
 #[cfg(any(test, feature = "headless-renderer"))]
@@ -1941,6 +1947,8 @@ mod tests {
             order: 0,
             bounds,
             content_mask: ContentMask::new(bounds),
+            transformation: TransformationMatrix::unit(),
+            local_content_mask: ContentMask::new(bounds),
             opacity: 1.0,
             source: gpui::SurfaceSource::Surface(image_buffer.clone()),
         });
