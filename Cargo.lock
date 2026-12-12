@@ -2380,6 +2380,7 @@ dependencies = [
 name = "gpui_platform_web"
 version = "0.3.0"
 dependencies = [
+ "accesskit",
  "anyhow",
  "async-channel",
  "console_error_panic_hook",
