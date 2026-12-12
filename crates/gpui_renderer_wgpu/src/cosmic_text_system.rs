@@ -1,4 +1,4 @@
-use anyhow::{Context as _, Ok, Result};
+use anyhow::{Context as _, Result};
 use cosmic_text::{
     Attrs, AttrsList, Ellipsize, Family, Font as CosmicTextFont,
     FontFeatures as CosmicFontFeatures, FontSystem, ShapeBuffer, ShapeLine, Stretch, Style, Weight,
@@ -437,9 +437,9 @@ impl CosmicTextSystemState {
             .iter()
             .filter_map(|id| self.font_system.db().face(*id))
             .filter(|face| {
-                face.families.iter().any(|(family, _)| {
-                    families.iter().any(|removed| family == removed.as_ref())
-                })
+                face.families
+                    .iter()
+                    .any(|(family, _)| families.iter().any(|removed| family == removed.as_ref()))
             })
             .map(|face| face.id)
             .collect::<FxHashSet<_>>();
@@ -461,12 +461,17 @@ impl CosmicTextSystemState {
             .retain(|database_id| !removed_database_ids.contains(database_id));
 
         // A face can have aliases. Restore it only after the last conflicting family leaves.
-        let remaining_families = self.added_font_ids.iter()
+        let remaining_families = self
+            .added_font_ids
+            .iter()
             .filter_map(|id| database.face(*id))
             .flat_map(|face| face.families.iter().map(|family| family.0.clone()))
             .collect::<FxHashSet<_>>();
         for mut face in self.shadowed_faces.extract_if(.., |face| {
-            !face.families.iter().any(|family| remaining_families.contains(&family.0))
+            !face
+                .families
+                .iter()
+                .any(|family| remaining_families.contains(&family.0))
         }) {
             face.id = cosmic_text::fontdb::ID::dummy();
             database.push_face_info(face);
@@ -631,9 +636,6 @@ impl CosmicTextSystemState {
         Ok(loaded_font_ids)
     }
 
-    /// Returns the weights to load a face at, and whether it has a weight
-    /// axis: the weights of a variable face's named instances, or the face's
-    /// own weight.
     /// The fallback chain of a primary face: each family's faces in turn,
     /// those matching the face's style first, then by weight.
     fn fallback_chain_for_face(
@@ -682,6 +684,9 @@ impl CosmicTextSystemState {
             .style(style)
     }
 
+    /// Returns the weights to load a face at, and whether it has a weight
+    /// axis: the weights of a variable face's named instances, or the face's
+    /// own weight.
     fn weights_of(
         &mut self,
         id: cosmic_text::fontdb::ID,
@@ -857,7 +862,8 @@ impl CosmicTextSystemState {
         }
         if let Some(ix) = self.loaded_fonts.iter().position(|loaded_font| {
             loaded_font.as_ref().is_some_and(|loaded_font| {
-                loaded_font.font.id() == id && (!loaded_font.variable || loaded_font.weight == weight)
+                loaded_font.font.id() == id
+                    && (!loaded_font.variable || loaded_font.weight == weight)
             })
         }) {
             self.font_ids_by_cosmic_id
@@ -1115,7 +1121,7 @@ impl CosmicTextSystemState {
                     || (loaded_font.variable && loaded_font.weight != glyph.font_weight)
             }) {
                 match self.font_id_for_cosmic_id(glyph.font_id, glyph.font_weight) {
-                    std::result::Result::Ok(resolved_id) => {
+                    Ok(resolved_id) => {
                         font_id = resolved_id;
                         loaded_font = self.loaded_font(font_id).ok();
                     }
