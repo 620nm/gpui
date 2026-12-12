@@ -270,6 +270,9 @@ fn node_to_json(
     if let Some(v) = node.toggled() {
         aria.insert("toggled".into(), json!(format!("{v:?}")));
     }
+    if node.is_disabled() {
+        aria.insert("disabled".into(), json!(true));
+    }
     if let Some(v) = node.orientation() {
         aria.insert("orientation".into(), json!(format!("{v:?}")));
     }
@@ -329,4 +332,40 @@ fn ephemeral_id(mut index: usize) -> String {
     }
     bytes.reverse();
     String::from_utf8(bytes).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use accesskit::{Node, Role, TreeId, TreeInfo};
+    use anyhow::{Context as _, Result};
+
+    #[test]
+    fn debug_tree_reports_only_disabled_controls() -> Result<()> {
+        let id = NodeId(1);
+        let mut debug = A11yDebug::default();
+        for disabled in [true, false] {
+            let mut button = Node::new(Role::Button);
+            if disabled {
+                button.set_disabled();
+            }
+            let update = TreeUpdate {
+                nodes: vec![(id, button)],
+                tree: Some(TreeInfo::new(id)),
+                tree_id: TreeId::ROOT,
+                focus: id,
+            };
+            debug.capture(&update, Some(id), None, None, FrameDebugInfo::default());
+            let json = debug
+                .to_json()
+                .context("missing captured accessibility tree")?;
+            let tree = serde_json::from_str::<serde_json::Value>(&json)?;
+            let aria = tree.pointer("/nodes/a/aria").context("missing button")?;
+            assert_eq!(
+                aria.get("disabled"),
+                disabled.then_some(&serde_json::Value::Bool(true))
+            );
+        }
+        Ok(())
+    }
 }
