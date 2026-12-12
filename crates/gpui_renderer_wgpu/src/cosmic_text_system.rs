@@ -467,31 +467,55 @@ impl CosmicTextSystemState {
             .filter_map(|id| database.face(*id))
             .flat_map(|face| face.families.iter().map(|family| family.0.clone()))
             .collect::<FxHashSet<_>>();
+        let mut restored_ids = FxHashMap::default();
         for mut face in self.shadowed_faces.extract_if(.., |face| {
             !face
                 .families
                 .iter()
                 .any(|family| remaining_families.contains(&family.0))
         }) {
+            let previous = face.id;
             face.id = cosmic_text::fontdb::ID::dummy();
-            database.push_face_info(face);
+            restored_ids.insert(previous, database.push_face_info(face));
         }
         self.font_system = FontSystem::new_with_locale_and_db(locale, database);
 
+        // fontdb assigns a fresh ID on restoration. Rebind each loaded weight in
+        // place so existing GPUI IDs survive without keeping obsolete font data.
         let mut removed_font_ids = FxHashSet::default();
-        for (index, loaded_font) in self.loaded_fonts.iter_mut().enumerate() {
-            if loaded_font
-                .as_ref()
-                .is_some_and(|loaded_font| removed_database_ids.contains(&loaded_font.font.id()))
-            {
-                *loaded_font = None;
-                removed_font_ids.insert(FontId(index));
+        for (index, slot) in self.loaded_fonts.iter_mut().enumerate() {
+            let Some(loaded) = slot else { continue };
+            let previous = loaded.font.id();
+            if let Some(&restored) = restored_ids.get(&previous) {
+                let weight = if loaded.variable { loaded.weight } else { Weight::NORMAL };
+                if let Some(font) = self.font_system.get_font(restored, weight) {
+                    loaded.font = font;
+                    continue;
+                }
+                log::warn!("Failed to reload restored font {restored:?}");
+            } else if !removed_database_ids.contains(&previous) {
+                continue;
             }
+            *slot = None;
+            removed_font_ids.insert(FontId(index));
         }
-        self.font_ids_by_cosmic_id
-            .retain(|_, font_id| !removed_font_ids.contains(font_id));
-        self.loaded_font_ids_by_key
-            .retain(|_, font_id| !removed_font_ids.contains(font_id));
+        self.font_ids_by_cosmic_id.retain(|(id, _), font_id| {
+            !restored_ids.contains_key(id) && !removed_font_ids.contains(font_id)
+        });
+        let mut restored_keys = Vec::new();
+        self.loaded_font_ids_by_key.retain(|key, font_id| {
+            if removed_font_ids.contains(font_id) {
+                return false;
+            }
+            if let Some(&restored) = restored_ids.get(&key.database_id) {
+                let mut key = key.clone();
+                key.database_id = restored;
+                restored_keys.push((key, *font_id));
+                return false;
+            }
+            true
+        });
+        self.loaded_font_ids_by_key.extend(restored_keys);
         self.font_ids_by_family_cache.clear();
         self.pending_glyph_images
             .retain(|params, _| !removed_font_ids.contains(&params.font_id));
@@ -1735,6 +1759,31 @@ mod tests {
                 text_system.font_weight_and_style(font_id)?,
                 (gpui::FontWeight::NORMAL, gpui::FontStyle::Normal)
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn restoring_system_faces_reuses_loaded_fonts() -> Result<()> {
+        let fonts = CosmicTextSystem::new_without_system_fonts("Lilex");
+        fonts.0.write().font_system.db_mut().load_font_file(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../assets/fonts/lilex/Lilex-Bold.ttf"
+        ))?;
+        let family = gpui::font("Lilex");
+        let system_id = fonts.font_id(&family)?;
+        for _ in 0..3 {
+            fonts.add_fonts(vec![Cow::Borrowed(LILEX)])?;
+            let added_id = fonts.font_id(&family)?;
+            assert_ne!(added_id, system_id);
+            fonts.remove_fonts(std::slice::from_ref(&family.family))?;
+            let restored_id = fonts.font_id(&family)?;
+            let state = fonts.0.read();
+            assert_eq!(state.loaded_fonts.iter().flatten().count(), 1);
+            assert_eq!(state.loaded_font_ids_by_key.len(), 1);
+            assert_eq!(restored_id, system_id);
+            assert_eq!(state.loaded_font(system_id)?.weight, Weight::BOLD);
+            assert!(state.loaded_font(added_id).is_err());
         }
         Ok(())
     }

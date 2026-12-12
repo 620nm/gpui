@@ -384,7 +384,7 @@ impl DirectWriteState {
         let set = unsafe { self.custom_font_set_builder.CreateFontSet()? };
         let collection = unsafe { components.factory.CreateFontCollectionFromFontSet(&set)? };
         self.custom_font_collection = collection;
-
+        self.invalidate_font_selections();
         Ok(())
     }
 
@@ -429,11 +429,15 @@ impl DirectWriteState {
         };
         self.custom_font_collection = collection;
         self.custom_font_set_builder = builder;
+        self.invalidate_font_selections();
+        Ok(())
+    }
+
+    fn invalidate_font_selections(&mut self) {
         // DirectWrite's loader retains the bytes, so previously issued IDs keep
         // working. New lookups must also rebuild fallback mappings to this collection.
         self.font_to_font_id.clear();
         self.font_info_cache.clear();
-        Ok(())
     }
 
     /// Builds the fallback for a font's fallback families, each looked up
@@ -2204,6 +2208,33 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn adding_faces_refreshes_primary_and_fallback_selections() -> anyhow::Result<()> {
+        let fonts = DirectWriteTextSystem::new()?;
+        let mut primary = gpui::font("Segoe UI");
+        primary.fallbacks = Some(gpui::FontFallbacks::from_fonts(vec!["Lilex".into()]));
+        let before = fonts.font_id(&primary)?;
+        fonts.add_fonts(vec![std::borrow::Cow::Borrowed(include_bytes!(
+            "../../../assets/fonts/lilex/Lilex-Regular.ttf"
+        ))])?;
+        let after = fonts.font_id(&primary)?;
+        assert_ne!(before, after);
+        let requested = gpui::font("Lilex").bold();
+        let regular = fonts.font_id(&requested)?;
+        fonts.add_fonts(vec![std::borrow::Cow::Borrowed(include_bytes!(
+            "../../../assets/fonts/lilex/Lilex-Bold.ttf"
+        ))])?;
+        let bold = fonts.font_id(&requested)?;
+        assert_ne!(bold, regular);
+        assert_ne!(fonts.font_id(&primary)?, after);
+        assert!(fonts.glyph_for_char(regular, 'm').is_some());
+        let state = fonts.state.read();
+        // SAFETY: The state owns the selected face for the duration of the call.
+        let weight = unsafe { state.fonts[bold.0].font_face.GetWeight() };
+        assert_eq!(weight, windows::Win32::Graphics::DirectWrite::DWRITE_FONT_WEIGHT_BOLD);
         Ok(())
     }
 
