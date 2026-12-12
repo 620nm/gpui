@@ -1646,6 +1646,7 @@ struct PolychromeSprite {
     AtlasTile tile;
     uint grayscale;
     float opacity;
+    Hsla tint;
     Bounds bounds;
     ContentMask content_mask;
     Corners corner_radii;
@@ -1657,7 +1658,7 @@ struct PolychromeSpriteFragmentInput {
     nointerpolation uint sprite_id: TEXCOORD0;
     float4 position: SV_Position;
     float2 tile_position: POSITION;
-    nointerpolation float opacity: TEXCOORD1;
+    nointerpolation float4 tint: TEXCOORD1;
     nointerpolation float4 tile_texel_centers: TEXCOORD2;
 };
 
@@ -1698,7 +1699,8 @@ PolychromeSpriteFragmentInput polychrome_sprite_vertex(uint vertex_id: SV_Vertex
         && sprite.grayscale == 0u
         && !transformed;
     output.sprite_id = sprite_id | (simple ? SIMPLE_PRIMITIVE_FLAG : 0u);
-    output.opacity = sprite.opacity;
+    output.tint = hsla_to_rgba(sprite.tint);
+    output.tint.a *= sprite.opacity;
     output.tile_texel_centers = tile_texel_centers(sprite.tile);
     return output;
 }
@@ -1709,7 +1711,7 @@ float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Targe
         input.tile_position, input.tile_texel_centers.xy, input.tile_texel_centers.zw);
     float4 color = t_sprite.Sample(s_sprite, tile_position);
     if ((input.sprite_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
-        return float4(color.rgb, color.a * input.opacity);
+        return color * input.tint;
     }
 
     PolychromeSprite sprite = poly_sprites[input.sprite_id];
@@ -1738,7 +1740,8 @@ float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Targe
     if (sprite.grayscale != 0u) {
         color.rgb = dot(color.rgb, GRAYSCALE_FACTORS);
     }
+    color *= input.tint;
     float distance = quad_sdf(position, sprite.bounds, sprite.corner_radii);
-    color.a *= input.opacity * saturate(0.5 - distance * pixel_scale) * mask_alpha;
+    color.a *= saturate(0.5 - distance * pixel_scale) * mask_alpha;
     return color;
 }

@@ -3224,6 +3224,7 @@ mod tests {
             tile: red,
             grayscale: false.into(),
             opacity: 1.0,
+            tint: gpui::white(),
             bounds,
             content_mask: ContentMask::new(bounds),
             local_content_mask: ContentMask::new(bounds),
@@ -3543,6 +3544,7 @@ mod tests {
             tile: poly_tile,
             grayscale: false.into(),
             opacity: 1.0,
+            tint: gpui::white(),
             bounds,
             content_mask: rounded_mask,
             corner_radii: Corners::default(),
@@ -4081,6 +4083,7 @@ mod tests {
             tile,
             grayscale: false.into(),
             opacity: 1.0,
+            tint: gpui::white(),
             bounds: Bounds {
                 origin: Point {
                     x: 28.0.into(),
@@ -4266,7 +4269,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<Underline>(), 34 * 4);
         assert_eq!(std::mem::size_of::<MonochromeSprite>(), 40 * 4);
         assert_eq!(std::mem::size_of::<SubpixelSprite>(), 40 * 4);
-        assert_eq!(std::mem::size_of::<PolychromeSprite>(), 42 * 4);
+        assert_eq!(std::mem::size_of::<PolychromeSprite>(), 46 * 4);
     }
 
     #[test]

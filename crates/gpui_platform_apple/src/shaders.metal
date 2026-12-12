@@ -881,7 +881,7 @@ struct PolychromeSpriteFragmentInput {
   float4 position [[position]];
   float2 tile_position;
   uint sprite_id [[flat]];
-  float opacity [[flat]];
+  float4 tint [[flat]];
   float4 tile_texel_centers [[flat]];
 };
 
@@ -916,11 +916,13 @@ vertex PolychromeSpriteFragmentInput polychrome_sprite_vertex(
   bool simple = !has_rounded_corners(sprite.corner_radii) &&
                 !has_rounded_corners(sprite.content_mask.corner_radii) &&
                 sprite.grayscale == 0u && !transformed;
+  float4 tint = hsla_to_rgba(sprite.tint);
+  tint.a *= sprite.opacity;
   return PolychromeSpriteFragmentInput{
       device_position,
       tile_position,
       sprite_id | (simple ? SIMPLE_PRIMITIVE_FLAG : 0u),
-      sprite.opacity,
+      tint,
       tile_texel_centers(sprite.tile, atlas_size)};
 }
 
@@ -935,7 +937,7 @@ fragment float4 polychrome_sprite_fragment(
                                input.tile_texel_centers.zw);
   float4 color = atlas_texture.sample(atlas_texture_sampler, tile_position);
   if ((input.sprite_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
-    return float4(color.rgb, color.a * input.opacity);
+    return color * input.tint;
   }
 
   PolychromeSprite sprite = sprites[input.sprite_id];
@@ -971,9 +973,9 @@ fragment float4 polychrome_sprite_fragment(
     color.g = grayscale;
     color.b = grayscale;
   }
+  color *= input.tint;
   float distance = quad_sdf(position, sprite.bounds, sprite.corner_radii);
-  color.a *=
-      input.opacity * saturate(0.5 - distance * pixel_scale) * mask_alpha;
+  color.a *= saturate(0.5 - distance * pixel_scale) * mask_alpha;
   return color;
 }
 

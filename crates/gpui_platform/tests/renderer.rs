@@ -135,3 +135,75 @@ fn rounded_content_mask_clips_opaque_quads() -> Result<()> {
     assert!(red > 0 && blue > 0, "expected a blended corner edge");
     Ok(())
 }
+
+#[test]
+fn image_tint_multiplies_color_and_alpha_after_grayscale() -> Result<()> {
+    use gpui::{AtlasKey, ImageId, PolychromeSprite, RenderImageParams, ScaledPixels};
+    use std::borrow::Cow;
+
+    let mut renderer = headless_renderer()?;
+    let key = AtlasKey::Image(RenderImageParams {
+        image_id: ImageId(1),
+        frame_index: 0,
+    });
+    // Two BGRA texels with the same color, one opaque and one half-transparent.
+    let tile = renderer
+        .sprite_atlas()
+        .get_or_insert_with(key, &mut || {
+            Ok(Some((
+                Size::new(DevicePixels(2), DevicePixels(1)),
+                Cow::Borrowed(&[80, 120, 200, 255, 80, 120, 200, 128]),
+            )))
+        })?
+        .context("missing image tile")?;
+    let mut scene = Scene::default();
+    let bounds = Bounds::new(Point::default(), Size::new(64.0.into(), 8.0.into()));
+    let content_mask = ContentMask::new(bounds);
+    scene.insert_primitive(Quad {
+        order: 0,
+        border_style: BorderStyle::Solid,
+        bounds,
+        content_mask,
+        background: gpui::black().into(),
+        border_color: gpui::black(),
+        corner_radii: Corners::default(),
+        border_widths: Edges::default(),
+        transformation: gpui::TransformationMatrix::unit(),
+        local_content_mask: content_mask,
+        pad: [0; 2],
+    });
+    let tint: Hsla = gpui::rgb(0x8040ff).into();
+    for (x, tint, grayscale, opacity) in [
+        (0., gpui::white(), false, 1.),
+        (16., tint, false, 1.),
+        (32., tint.opacity(0.5), false, 0.5),
+        (48., tint, true, 1.),
+    ] {
+        scene.insert_primitive(PolychromeSprite {
+            order: 0,
+            pad: 0,
+            tile,
+            grayscale: grayscale.into(),
+            opacity,
+            tint,
+            bounds: Bounds::new(
+                Point::new(ScaledPixels(x), ScaledPixels(0.)),
+                Size::new(16.0.into(), 8.0.into()),
+            ),
+            content_mask,
+            corner_radii: Corners::default(),
+            transformation: gpui::TransformationMatrix::unit(),
+            local_content_mask: content_mask,
+        });
+    }
+    scene.finish();
+
+    let image =
+        renderer.render_scene_to_image(&scene, Size::new(DevicePixels(64), DevicePixels(8)))?;
+    assert_color(image.get_pixel(1, 4).0, [200, 120, 80, 255]);
+    assert_color(image.get_pixel(17, 4).0, [100, 30, 80, 255]);
+    // Half image alpha, half tint alpha and half opacity over black.
+    assert_color(image.get_pixel(46, 4).0, [13, 4, 10, 255]);
+    assert_color(image.get_pixel(49, 4).0, [67, 34, 134, 255]);
+    Ok(())
+}

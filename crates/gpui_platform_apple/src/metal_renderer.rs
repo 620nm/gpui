@@ -1863,6 +1863,7 @@ mod tests {
             tile: red,
             grayscale: false.into(),
             opacity: 1.0,
+            tint: gpui::white(),
             bounds,
             content_mask: ContentMask::new(bounds),
             local_content_mask: ContentMask::new(bounds),
