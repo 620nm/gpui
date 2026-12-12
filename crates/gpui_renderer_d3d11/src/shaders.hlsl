@@ -1204,6 +1204,8 @@ struct PathPaint {
     Background color;
     uint even_odd;
     uint pad;
+    TransformationMatrix transformation;
+    ContentMask local_content_mask;
 };
 
 StructuredBuffer<PathTile> path_tiles: register(t1);
@@ -1235,8 +1237,9 @@ PathTileFragmentInput path_tile_vertex(uint vertex_id: SV_VertexID, uint tile_id
 
     PathTileFragmentInput output;
     output.position = to_device_position_impl(position);
-    bool unrounded_mask = !has_rounded_corners(paint.content_mask.corner_radii);
-    output.tile_id = tile_index | (unrounded_mask ? SIMPLE_PRIMITIVE_FLAG : 0u);
+    bool simple_mask = !is_transformed(paint.transformation)
+        && !has_rounded_corners(paint.content_mask.corner_radii);
+    output.tile_id = tile_index | (simple_mask ? SIMPLE_PRIMITIVE_FLAG : 0u);
     output.curve_box = float4(tile.curves_top_left, tile.curves_bottom_right);
     output.background = prepare_background(paint.color);
     return output;
@@ -1309,21 +1312,39 @@ void correct_for_endpoint(float2 endpoint, float step, float2 reference, float2 
 
 float4 path_tile_fragment(PathTileFragmentInput input): SV_Target {
     float2 center = floor(input.position.xy) + 0.5;
-    bool unrounded_mask = (input.tile_id & SIMPLE_PRIMITIVE_FLAG) != 0u;
+    bool simple_mask = (input.tile_id & SIMPLE_PRIMITIVE_FLAG) != 0u;
     bool outside_curves = input.background.tag == 0u
         && (any(center < input.curve_box.xy) || any(center > input.curve_box.zw));
-    if (unrounded_mask && outside_curves) {
+    if (simple_mask && outside_curves) {
         return input.background.color0;
     }
     PathTile tile = path_tiles[input.tile_id & ~SIMPLE_PRIMITIVE_FLAG];
     PathPaint paint = path_paints[tile.paint];
     float mask_alpha = 1.0;
-    if (!unrounded_mask) {
+    if (!simple_mask) {
         mask_alpha = content_mask_alpha(input.position.xy, paint.content_mask);
-        if (mask_alpha == 0.0) {
+        if (!(mask_alpha > 0.0)) {
             return float4(0.0, 0.0, 0.0, 0.0);
         }
     }
+
+    if (is_transformed(paint.transformation)) {
+        if (has_rounded_corners(paint.local_content_mask.corner_radii)) {
+            mask_alpha *= content_mask_alpha_transformed(
+                input.position.xy,
+                paint.local_content_mask,
+                paint.transformation);
+            if (!(mask_alpha > 0.0)) {
+                return float4(0.0, 0.0, 0.0, 0.0);
+            }
+        } else {
+            float2 local_position = untransform_position(input.position.xy, paint.transformation);
+            if (any(distance_from_clip_rect_impl(local_position, paint.local_content_mask.bounds) < 0.0)) {
+                return float4(0.0, 0.0, 0.0, 0.0);
+            }
+        }
+    }
+
     if (outside_curves) {
         return float4(input.background.color0.rgb, input.background.color0.a * mask_alpha);
     }

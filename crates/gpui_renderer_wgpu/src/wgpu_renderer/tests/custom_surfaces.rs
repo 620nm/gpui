@@ -126,9 +126,95 @@ fn custom_surface(
         order: 0,
         bounds: scaled_bounds(x, width),
         content_mask: ContentMask::new(scaled_bounds(x, mask_width)),
+        transformation: TransformationMatrix::unit(),
+        local_content_mask: ContentMask::default(),
         opacity,
         source: gpui::SurfaceSource::Custom(surface),
     }
+}
+
+#[cfg(all(target_os = "linux", feature = "test-support"))]
+#[test]
+fn paths_and_surfaces_respect_rotated_clips() -> anyhow::Result<()> {
+    use gpui::{AppContext, Context, IntoElement, Render, Styled, Window, canvas, point, px, size};
+
+    fn with_rotated_clip(
+        window: &mut Window,
+        x: f32,
+        radius: f32,
+        paint: impl FnOnce(&mut Window),
+    ) {
+        let matrix = TransformationMatrix::unit()
+            .translate(point(ScaledPixels(x), ScaledPixels(32.)))
+            .rotate(Radians(std::f32::consts::FRAC_PI_4));
+        let square = Bounds::new(point(px(-16.), px(-16.)), size(px(32.), px(32.)));
+        let mask = ContentMask::rounded(square, Corners::all(px(radius)));
+        window.with_element_transformation(Some(matrix), |window| {
+            window.with_content_mask(Some(mask), paint);
+        });
+    }
+
+    struct ClippedContent;
+
+    impl Render for ClippedContent {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            canvas(
+                |_, _, _| {},
+                |bounds, _, window, _| {
+                    window.paint_quad(gpui::fill(bounds, gpui::blue()));
+                    let outer = Bounds::new(point(px(0.), px(18.)), size(px(128.), px(46.)));
+                    window.with_content_mask(Some(ContentMask::new(outer)), |window| {
+                        with_rotated_clip(window, 32., 0., |window| {
+                            let rect =
+                                Bounds::new(point(px(-32.), px(-32.)), size(px(64.), px(64.)));
+                            let mut path = gpui::PathBuilder::fill();
+                            path.move_to(rect.origin);
+                            path.line_to(rect.top_right());
+                            path.line_to(rect.bottom_right());
+                            path.line_to(rect.bottom_left());
+                            path.close();
+                            window.paint_path(path.build().expect("valid rectangle"), gpui::red());
+                        });
+                        with_rotated_clip(window, 96., 12., |window| {
+                            let surface = cleared_surface(
+                                wgpu::TextureFormat::Rgba8Unorm,
+                                wgpu::Color::GREEN,
+                                SurfaceFrames::default(),
+                            );
+                            window.paint_custom_surface(bounds, surface);
+                        });
+                    });
+                },
+            )
+            .size_full()
+        }
+    }
+
+    let mut cx = gpui::HeadlessAppContext::with_platform(
+        std::sync::Arc::new(crate::CosmicTextSystem::new_without_system_fonts(
+            "sans-serif",
+        )),
+        std::sync::Arc::new(()),
+        || Ok(Some(Box::new(WgpuHeadlessRenderer::new()?))),
+    );
+    let window = cx.open_window(size(px(128.), px(64.)), |_, cx| cx.new(|_| ClippedContent))?;
+    for scale in [1u32, 2] {
+        cx.simulate_window_scale_factor_change(window.into(), scale as f32);
+        cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))?;
+        let image = cx.capture_screenshot(window.into())?;
+        let check = |x: u32, y: u32, color| assert_pixel(&image, x * scale, y * scale, color);
+        check(32, 32, RED);
+        check(96, 32, [0, 255, 0, 255]);
+        for x in [96, 32] {
+            check(x, 16, BLUE); // Above the outer window clip.
+            // Inside the bounding box of the rotated square, outside the diamond.
+            check(x + 15, 47, BLUE);
+        }
+        // Near the lower tip of the diamond only the rounded mask cuts it off.
+        check(32, 51, RED);
+        check(96, 51, BLUE);
+    }
+    Ok(())
 }
 
 /// A custom surface draws in paint order between two quads, clipped to its

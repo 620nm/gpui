@@ -138,13 +138,15 @@ impl From<ContentMask<ScaledPixels>> for PodContentMask {
 struct SurfaceParams {
     bounds: PodBounds,
     content_mask: PodContentMask,
+    local_content_mask: PodContentMask,
+    rotation_scale: [[f32; 2]; 2],
+    translation: [f32; 2],
     /// `fs_surface`'s source kind (see `SurfaceParams` in `shaders.wgsl`).
     kind: u32,
     opacity: f32,
-    pad: [u32; 2],
 }
 
-const _: () = assert!(size_of::<SurfaceParams>() == 64);
+const _: () = assert!(size_of::<SurfaceParams>() == 112);
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -1777,9 +1779,11 @@ impl WgpuRendererCore {
                     .map(|coordinate| ScaledPixels(coordinate.0 as f32))
                     .into(),
                 content_mask: surface.content_mask.into(),
+                local_content_mask: surface.local_content_mask.into(),
+                rotation_scale: surface.transformation.rotation_scale,
+                translation: surface.transformation.translation,
                 kind: if is_srgb { 2 } else { 1 },
                 opacity: surface.opacity,
-                pad: [0; 2],
             };
             resources
                 .queue
@@ -4250,7 +4254,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<Shadow>(), 46 * 4);
         assert_eq!(std::mem::size_of::<PathTile>(), 14 * 4);
         assert_eq!(std::mem::size_of::<PathCurve>(), 10 * 4);
-        assert_eq!(std::mem::size_of::<PathPaint>(), 32 * 4);
+        assert_eq!(std::mem::size_of::<PathPaint>(), 46 * 4);
         assert_eq!(std::mem::size_of::<Underline>(), 34 * 4);
         assert_eq!(std::mem::size_of::<MonochromeSprite>(), 40 * 4);
         assert_eq!(std::mem::size_of::<SubpixelSprite>(), 40 * 4);

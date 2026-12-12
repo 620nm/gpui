@@ -510,6 +510,25 @@ fn content_mask_alpha_transformed(
     return saturate(0.5 - local_sdf / grad_len);
 }
 
+// Paths and surfaces are clipped to the window rectangle in the vertex stage.
+// Only their local clip needs to be mapped back through the element transform.
+fn window_space_mask_alpha(
+    position: vec2<f32>,
+    mask: ContentMask,
+    local_mask: ContentMask,
+    transform: TransformationMatrix,
+) -> f32 {
+    let alpha = content_mask_alpha(position, mask);
+    if (!is_transformed(transform)) {
+        return alpha;
+    }
+    if (has_rounded_corners(local_mask.corner_radii)) {
+        return alpha * content_mask_alpha_transformed(position, local_mask, transform);
+    }
+    let local = untransform_position(position, transform);
+    return select(0.0, alpha, all(distance_from_clip_rect_impl(local, local_mask.bounds) >= vec4<f32>(0.0)));
+}
+
 // Abstract away the final color transformation based on the
 // target alpha compositing mode.
 fn blend_color(color: vec4<f32>, alpha_factor: f32) -> vec4<f32> {
@@ -1345,6 +1364,8 @@ struct PathPaint {
     color: Background,
     even_odd: u32,
     pad: u32,
+    transformation: TransformationMatrix,
+    local_content_mask: ContentMask,
 }
 
 struct PathTileVarying {
@@ -1373,8 +1394,9 @@ fn vs_path_tile(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) 
 
     var out = PathTileVarying();
     out.position = to_device_position_impl(position);
-    let unrounded_mask = !has_rounded_corners(paint.content_mask.corner_radii);
-    out.tile_id = instance_id | select(0u, SIMPLE_PRIMITIVE_FLAG, unrounded_mask);
+    let simple_mask = !is_transformed(paint.transformation)
+        && !has_rounded_corners(paint.content_mask.corner_radii);
+    out.tile_id = instance_id | select(0u, SIMPLE_PRIMITIVE_FLAG, simple_mask);
     out.curve_box = vec4<f32>(tile.curves_top_left, tile.curves_bottom_right);
     let background = prepare_background(paint.color);
     out.background_color0 = background.color0;
@@ -1448,17 +1470,18 @@ fn correct_for_endpoint(endpoint: vec2<f32>, step: f32, reference: vec2<f32>, ce
 @fragment
 fn fs_path_tile(input: PathTileVarying) -> @location(0) vec4<f32> {
     let center = floor(input.position.xy) + 0.5;
-    let unrounded_mask = (input.tile_id & SIMPLE_PRIMITIVE_FLAG) != 0u;
+    let simple_mask = (input.tile_id & SIMPLE_PRIMITIVE_FLAG) != 0u;
     let outside_curves = input.background_tag == 0u
         && (any(center < input.curve_box.xy) || any(center > input.curve_box.zw));
-    if (unrounded_mask && outside_curves) {
+    if (simple_mask && outside_curves) {
         return blend_color(input.background_color0, 1.0);
     }
     let tile = load_path_tile(input.tile_id & ~SIMPLE_PRIMITIVE_FLAG);
     let paint = load_path_paint(tile.paint);
     var mask_alpha = 1.0;
-    if (!unrounded_mask) {
-        mask_alpha = content_mask_alpha(input.position.xy, paint.content_mask);
+    if (!simple_mask) {
+        mask_alpha = window_space_mask_alpha(input.position.xy, paint.content_mask,
+            paint.local_content_mask, paint.transformation);
         if (mask_alpha == 0.0) {
             return vec4<f32>(0.0);
         }
@@ -1772,11 +1795,13 @@ fn fs_poly_sprite(input: PolySpriteVarying) -> @location(0) vec4<f32> {
 struct SurfaceParams {
     bounds: Bounds,
     content_mask: ContentMask,
+    local_content_mask: ContentMask,
+    // Pack the two rows together: std140 pads each column of a mat2 to 16 bytes.
+    rotation_scale: vec4<f32>,
+    translation: vec2<f32>,
     // 0: Y and CbCr planes; 1: premultiplied RGBA; 2: premultiplied RGBA from an sRGB view.
     kind: u32,
     opacity: f32,
-    // WebGL2 requires a uniform buffer's size to be a multiple of 16 bytes.
-    pad: vec2<u32>,
 }
 
 @group(1) @binding(0) var<uniform> surface_locals: SurfaceParams;
@@ -1810,7 +1835,10 @@ fn vs_surface(@builtin(vertex_index) vertex_id: u32) -> SurfaceVarying {
 
 @fragment
 fn fs_surface(input: SurfaceVarying) -> @location(0) vec4<f32> {
-    let mask_alpha = content_mask_alpha(input.position.xy, surface_locals.content_mask);
+    let rows = surface_locals.rotation_scale;
+    let transform = TransformationMatrix(mat2x2<f32>(rows.xy, rows.zw), surface_locals.translation);
+    let mask_alpha = window_space_mask_alpha(input.position.xy, surface_locals.content_mask,
+        surface_locals.local_content_mask, transform);
     if (surface_locals.kind != 0u) {
         let texture_size = vec2<f32>(textureDimensions(t_y, 0));
         var texel: vec4<f32>;
