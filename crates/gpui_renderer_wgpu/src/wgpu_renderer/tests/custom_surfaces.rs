@@ -154,6 +154,17 @@ fn paths_and_surfaces_respect_rotated_clips() -> anyhow::Result<()> {
         });
     }
 
+    fn paint_red_path(window: &mut Window) {
+        let rect = Bounds::new(point(px(-32.), px(-32.)), size(px(64.), px(64.)));
+        let mut path = gpui::PathBuilder::fill();
+        path.move_to(rect.origin);
+        path.line_to(rect.top_right());
+        path.line_to(rect.bottom_right());
+        path.line_to(rect.bottom_left());
+        path.close();
+        window.paint_path(path.build().expect("valid rectangle"), gpui::red());
+    }
+
     struct ClippedContent;
 
     impl Render for ClippedContent {
@@ -162,27 +173,33 @@ fn paths_and_surfaces_respect_rotated_clips() -> anyhow::Result<()> {
                 |_, _, _| {},
                 |bounds, _, window, _| {
                     window.paint_quad(gpui::fill(bounds, gpui::blue()));
-                    let outer = Bounds::new(point(px(0.), px(18.)), size(px(128.), px(46.)));
+                    let outer = Bounds::new(point(px(0.), px(18.)), size(px(384.), px(46.)));
                     window.with_content_mask(Some(ContentMask::new(outer)), |window| {
-                        with_rotated_clip(window, 32., 0., |window| {
-                            let rect =
-                                Bounds::new(point(px(-32.), px(-32.)), size(px(64.), px(64.)));
-                            let mut path = gpui::PathBuilder::fill();
-                            path.move_to(rect.origin);
-                            path.line_to(rect.top_right());
-                            path.line_to(rect.bottom_right());
-                            path.line_to(rect.bottom_left());
-                            path.close();
-                            window.paint_path(path.build().expect("valid rectangle"), gpui::red());
-                        });
-                        with_rotated_clip(window, 96., 12., |window| {
-                            let surface = cleared_surface(
-                                wgpu::TextureFormat::Rgba8Unorm,
-                                wgpu::Color::GREEN,
-                                SurfaceFrames::default(),
-                            );
-                            window.paint_custom_surface(bounds, surface);
-                        });
+                        for (x, radius) in [(32., 0.), (160., 12.)] {
+                            with_rotated_clip(window, x, radius, paint_red_path);
+                        }
+                        for (x, radius) in [(96., 12.), (224., 0.)] {
+                            with_rotated_clip(window, x, radius, |window| {
+                                let surface = cleared_surface(
+                                    wgpu::TextureFormat::Rgba8Unorm,
+                                    wgpu::Color::GREEN,
+                                    SurfaceFrames::default(),
+                                );
+                                window.paint_custom_surface(bounds, surface);
+                            });
+                        }
+                        // Only the rectangular clip can be handled entirely by vertex clipping.
+                        for (x, radius) in [(275., 0.), (339., 8.)] {
+                            let matrix = TransformationMatrix {
+                                rotation_scale: [[2., 0.], [0., 1.5]],
+                                translation: [x, 20.],
+                            };
+                            let square = Bounds::new(Point::default(), size(px(16.), px(16.)));
+                            let mask = ContentMask::rounded(square, Corners::all(px(radius)));
+                            window.with_element_transformation(Some(matrix), |window| {
+                                window.with_content_mask(Some(mask), paint_red_path);
+                            });
+                        }
                     });
                 },
             )
@@ -190,29 +207,62 @@ fn paths_and_surfaces_respect_rotated_clips() -> anyhow::Result<()> {
         }
     }
 
-    let mut cx = gpui::HeadlessAppContext::with_platform(
-        std::sync::Arc::new(crate::CosmicTextSystem::new_without_system_fonts(
-            "sans-serif",
-        )),
-        std::sync::Arc::new(()),
-        || Ok(Some(Box::new(WgpuHeadlessRenderer::new()?))),
-    );
-    let window = cx.open_window(size(px(128.), px(64.)), |_, cx| cx.new(|_| ClippedContent))?;
-    for scale in [1u32, 2] {
-        cx.simulate_window_scale_factor_change(window.into(), scale as f32);
-        cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))?;
-        let image = cx.capture_screenshot(window.into())?;
-        let check = |x: u32, y: u32, color| assert_pixel(&image, x * scale, y * scale, color);
-        check(32, 32, RED);
-        check(96, 32, [0, 255, 0, 255]);
-        for x in [96, 32] {
-            check(x, 16, BLUE); // Above the outer window clip.
-            // Inside the bounding box of the rotated square, outside the diamond.
-            check(x + 15, 47, BLUE);
+    // Exercise the WebGL2 texture decoder even on a device with storage buffers.
+    // The second path uses a different mask, so its readback also checks the paint stride.
+    for uses_texture_instance_data in [false, true] {
+        let (context, target_format) = WgpuContext::new_headless()?;
+        if !uses_texture_instance_data && context.uses_texture_instance_data() {
+            continue;
         }
-        // Near the lower tip of the diamond only the rounded mask cuts it off.
-        check(32, 51, RED);
-        check(96, 51, BLUE);
+        let mut cx = gpui::HeadlessAppContext::with_platform(
+            std::sync::Arc::new(crate::CosmicTextSystem::new_without_system_fonts(
+                "sans-serif",
+            )),
+            std::sync::Arc::new(()),
+            move || {
+                Ok(Some(Box::new(WgpuHeadlessRenderer::from_context(
+                    context.clone(),
+                    target_format,
+                    uses_texture_instance_data,
+                ))))
+            },
+        );
+        let window = cx.open_window(size(px(384.), px(64.)), |_, cx| cx.new(|_| ClippedContent))?;
+        for scale in [1., 1.25, 2.] {
+            cx.simulate_window_scale_factor_change(window.into(), scale);
+            cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))?;
+            let image = cx.capture_screenshot(window.into())?;
+            let check = |x: u32, y: u32, color| {
+                assert_pixel(
+                    &image,
+                    (x as f32 * scale) as u32,
+                    (y as f32 * scale) as u32,
+                    color,
+                )
+            };
+            let green = [0, 255, 0, 255];
+            for (x, color, tip) in [
+                (32, RED, RED),
+                (96, green, BLUE),
+                (160, RED, BLUE),
+                (224, green, green),
+            ] {
+                check(x, 32, color);
+                check(x, 16, BLUE); // Above the outer window clip.
+                // Inside the bounding box of the rotated square, outside the diamond.
+                check(x + 15, 47, BLUE);
+                // Near the lower tip of the diamond only the rounded mask cuts it off.
+                check(x, 51, tip);
+            }
+            check(276, 21, RED);
+            check(340, 21, BLUE);
+            check(355, 32, RED);
+            if scale == 1.25 {
+                // The local left edge lands at 343.75, inside the outward-snapped window mask.
+                assert_pixel(&image, 343, 40, BLUE);
+                assert_pixel(&image, 344, 40, RED);
+            }
+        }
     }
     Ok(())
 }

@@ -1337,6 +1337,7 @@ pub struct PaintSurface {
     pub content_mask: ContentMask<ScaledPixels>,
     /// Maps the local clip to the window. The destination is already in window space.
     pub transformation: TransformationMatrix,
+    /// Local clip in device pixels before the transform. Ignored for the identity transform.
     pub local_content_mask: ContentMask<ScaledPixels>,
     /// The element opacity the surface was painted with. The wgpu renderer
     /// applies it to custom surfaces; the Metal renderer draws CoreVideo
@@ -1404,6 +1405,7 @@ pub struct PathPaint {
     pub pad: u32, // align to 8 bytes
     /// Maps the local clip to the window. Path tiles are already in window space.
     pub transformation: TransformationMatrix,
+    /// Local clip in device pixels before the transform. Ignored for the identity transform.
     pub local_content_mask: ContentMask<ScaledPixels>,
 }
 
@@ -1446,7 +1448,7 @@ impl PaintedPath {
         Self::new_with_clip(
             path,
             scale_factor,
-            content_mask,
+            content_mask.scale(scale_factor),
             color,
             TransformationMatrix::unit(),
             ContentMask::default(),
@@ -1456,12 +1458,11 @@ impl PaintedPath {
     pub(crate) fn new_with_clip(
         path: Path,
         scale_factor: f32,
-        content_mask: ContentMask<Pixels>,
+        content_mask: ContentMask<ScaledPixels>,
         color: Background,
         transformation: TransformationMatrix,
         local_content_mask: ContentMask<ScaledPixels>,
     ) -> Self {
-        let content_mask = content_mask.scale(scale_factor);
         let mut tiles = path.bin(scale_factor);
         tiles.retain_visible(content_mask.bounds);
         let paint = PathPaint {
