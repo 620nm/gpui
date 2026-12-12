@@ -3165,6 +3165,9 @@ pub enum CursorStyle {
     /// corresponds to the CSS cursor value `crosshair`
     Crosshair,
 
+    /// A four-way move cursor, corresponding to the CSS cursor value `move`.
+    Move,
+
     /// A closed hand cursor
     /// corresponds to the CSS cursor value `grabbing`
     ClosedHand,
