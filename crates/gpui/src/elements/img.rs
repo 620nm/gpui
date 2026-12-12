@@ -513,6 +513,7 @@ impl Element for Img {
                             data,
                             layout_state.frame_index,
                             self.style.grayscale,
+                            None,
                         )
                         .log_err();
                 } else if let Some(replacement) = &mut layout_state.replacement {

@@ -242,6 +242,7 @@ fn tile_scene(tile: AtlasTile) -> Scene {
             tile,
             grayscale: PaddedBool32::from(false),
             opacity: 1.0,
+            tint: gpui::white(),
             bounds,
             content_mask,
             corner_radii: Corners::default(),

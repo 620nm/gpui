@@ -1256,6 +1256,8 @@ pub struct PolychromeSprite {
     pub tile: AtlasTile,
     pub grayscale: PaddedBool32,
     pub opacity: f32,
+    /// Multiplies the sampled color after grayscale conversion. White leaves it unchanged.
+    pub tint: Hsla,
     pub bounds: Bounds<ScaledPixels>,
     pub content_mask: ContentMask<ScaledPixels>,
     pub corner_radii: Corners<ScaledPixels>,

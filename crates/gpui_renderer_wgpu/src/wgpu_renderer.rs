@@ -3022,6 +3022,7 @@ mod tests {
             tile: red,
             grayscale: false.into(),
             opacity: 1.0,
+            tint: gpui::white(),
             bounds,
             content_mask: ContentMask { bounds },
             corner_radii: Corners::default(),
@@ -3229,7 +3230,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<Underline>(), 16 * 4);
         assert_eq!(std::mem::size_of::<MonochromeSprite>(), 28 * 4);
         assert_eq!(std::mem::size_of::<SubpixelSprite>(), 28 * 4);
-        assert_eq!(std::mem::size_of::<PolychromeSprite>(), 24 * 4);
+        assert_eq!(std::mem::size_of::<PolychromeSprite>(), 28 * 4);
     }
 
     #[test]
