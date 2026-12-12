@@ -114,10 +114,12 @@ impl WgpuSurfaceProducer {
             return None;
         }
 
+        // Results are read innermost scope first: a failed allocation is reported
+        // ahead of the validation errors that using its resource goes on to raise.
         let scopes = [
-            wgpu::ErrorFilter::OutOfMemory,
-            wgpu::ErrorFilter::Internal,
             wgpu::ErrorFilter::Validation,
+            wgpu::ErrorFilter::Internal,
+            wgpu::ErrorFilter::OutOfMemory,
         ]
         .map(|filter| device.push_error_scope(filter));
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
