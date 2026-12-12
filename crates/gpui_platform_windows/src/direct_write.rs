@@ -361,12 +361,14 @@ impl DirectWriteState {
             // SAFETY: The slice is valid for the call. With no owner object,
             // DirectWrite copies the bytes before the slice can be dropped.
             unsafe {
-                let font_file = components.in_memory_loader.CreateInMemoryFontFileReference(
-                    &components.factory,
-                    data.as_ptr().cast(),
-                    length,
-                    None,
-                )?;
+                let font_file = components
+                    .in_memory_loader
+                    .CreateInMemoryFontFileReference(
+                        &components.factory,
+                        data.as_ptr().cast(),
+                        length,
+                        None,
+                    )?;
                 self.custom_font_set_builder.AddFontFile(&font_file)?;
             }
         }
