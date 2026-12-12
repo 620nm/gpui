@@ -16,7 +16,7 @@ use gpui::{
     PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton, PromptLevel,
     RequestFrameOptions, ResizeEdge, Scene, Size, TextInputConfiguration, TextInputStateChange,
     WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowControls,
-    WindowDecorations, WindowInsets, WindowParams, WindowVisibility, px,
+    WindowDecorations, WindowInsets, WindowParams, WindowVisibility, point, px,
 };
 use gpui_renderer_wgpu::{WgpuContext, WgpuRenderer, WgpuSurfaceConfig, wgpu};
 use wasm_bindgen::prelude::*;
@@ -1047,7 +1047,36 @@ impl PlatformWindow for WebWindow {
         self.inner.state.borrow().renderer.gpu_specs()
     }
 
-    fn update_ime_position(&self, _bounds: Bounds<Pixels>) {}
+    fn update_ime_position(&self, bounds: Bounds<Pixels>) {
+        // Software keyboards show candidates in their own strip. Moving the
+        // focused mirror can pan the page when the keyboard opens over it.
+        if self.inner.touch_input {
+            return;
+        }
+
+        // Keep the mirror visible so the browser won't scroll to reveal it.
+        let visible_bounds = self.inner.viewport.borrow().visible_bounds;
+        let size = bounds.size.min(&visible_bounds.size);
+        let origin = bounds.origin.clamp(
+            &visible_bounds.origin,
+            &point(
+                visible_bounds.right() - size.width,
+                visible_bounds.bottom() - size.height,
+            ),
+        );
+
+        // Window coordinates start at the canvas padding edge. A fixed
+        // textarea is positioned relative to the layout viewport instead.
+        let canvas = &self.inner.canvas;
+        let canvas_rect = canvas.get_bounding_client_rect();
+        let canvas_origin = point(
+            px((canvas_rect.left() + f64::from(canvas.client_left())) as f32),
+            px((canvas_rect.top() + f64::from(canvas.client_top())) as f32),
+        );
+        self.inner
+            .ime_mirror
+            .set_caret_bounds(Bounds::new(canvas_origin + origin, size));
+    }
 
     fn request_decorations(&self, _decorations: WindowDecorations) {}
 

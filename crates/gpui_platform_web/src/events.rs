@@ -859,7 +859,7 @@ impl WebWindowInner {
                 let event: web_sys::KeyboardEvent = event.unchecked_into();
                 let at_input = event
                     .target()
-                    .is_some_and(|target| target == *this.ime_mirror.event_target());
+                    .is_some_and(|target| this.ime_mirror.is_element(&target));
                 if at_input {
                     return;
                 }
