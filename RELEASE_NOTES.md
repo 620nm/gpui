@@ -100,6 +100,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 - gpui_renderer_wgpu: Recover when the GPU fails to allocate a depth texture so a window can draw again without another resize.
 - gpui_renderer_wgpu: Fetch custom surface texels directly when the texture matches its visible device size to prevent color bleed between adjacent pixels.
 - gpui_renderer_wgpu: Report custom surface allocation failures before GPU validation errors caused by the failed allocation.
+- gpui: Clip primitives to the rotated edges of their element as well as the window clip.
 - gpui: Fix the FreeBSD dispatcher build.
 - gpui_platform_apple: Shape characters a font lacks with the fonts it lists as fallbacks on macOS and iOS when the app added those fonts with `add_fonts`. Core Text looked fallback families up only among installed fonts and used a system font instead. ([#380](https://github.com/zed-industries/gpui/pull/380))
 - gpui_renderer_wgpu: Shape characters a font lacks with the fonts it lists as fallbacks on Linux and the web. ASCII characters went to a system font instead, and so did characters only a fallback family's other faces cover, such as a glyph only its Bold face has. ([#380](https://github.com/zed-industries/gpui/pull/380))
