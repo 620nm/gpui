@@ -1008,9 +1008,21 @@ vertex PathTileFragmentInput path_tile_vertex(
       float2((vertex_id & 1u) != 0u ? bottom_right.x : top_left.x,
              (vertex_id & 2u) != 0u ? bottom_right.y : top_left.y);
 
-  bool simple_mask =
-      !is_transformed(paint.transformation) &&
+  bool transformed = is_transformed(paint.transformation);
+  bool rectangular_window_mask =
       !has_rounded_corners(paint.content_mask.corner_radii);
+  bool axis_aligned_positive_scale =
+      paint.transformation.rotation_scale[0][0] > 0.0 &&
+      paint.transformation.rotation_scale[1][1] > 0.0 &&
+      paint.transformation.rotation_scale[0][1] == 0.0 &&
+      paint.transformation.rotation_scale[1][0] == 0.0;
+  bool rectangular_local_mask =
+      !has_rounded_corners(paint.local_content_mask.corner_radii);
+  // A unit transformation leaves the local clip inactive. Positive axis-aligned
+  // scales keep both rectangular clips axis-aligned, so vertex clipping covers them.
+  bool simple_mask = rectangular_window_mask &&
+                     (!transformed ||
+                      (axis_aligned_positive_scale && rectangular_local_mask));
   return PathTileFragmentInput{
       to_device_position_impl(position, viewport_size),
       tile_id | (simple_mask ? SIMPLE_PRIMITIVE_FLAG : 0u),

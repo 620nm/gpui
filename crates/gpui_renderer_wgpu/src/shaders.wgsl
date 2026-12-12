@@ -1394,8 +1394,13 @@ fn vs_path_tile(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) 
 
     var out = PathTileVarying();
     out.position = to_device_position_impl(position);
-    let simple_mask = !is_transformed(paint.transformation)
-        && !has_rounded_corners(paint.content_mask.corner_radii);
+    // The vertex bounds already intersect both rectangles for a positive axis-aligned scale.
+    let matrix = paint.transformation.rotation_scale;
+    let axis_aligned = matrix[0][0] > 0.0 && matrix[1][1] > 0.0
+        && matrix[0][1] == 0.0 && matrix[1][0] == 0.0;
+    let simple_mask = !has_rounded_corners(paint.content_mask.corner_radii)
+        && (!is_transformed(paint.transformation)
+            || (axis_aligned && !has_rounded_corners(paint.local_content_mask.corner_radii)));
     out.tile_id = instance_id | select(0u, SIMPLE_PRIMITIVE_FLAG, simple_mask);
     out.curve_box = vec4<f32>(tile.curves_top_left, tile.curves_bottom_right);
     let background = prepare_background(paint.color);
@@ -1482,7 +1487,7 @@ fn fs_path_tile(input: PathTileVarying) -> @location(0) vec4<f32> {
     if (!simple_mask) {
         mask_alpha = window_space_mask_alpha(input.position.xy, paint.content_mask,
             paint.local_content_mask, paint.transformation);
-        if (mask_alpha == 0.0) {
+        if (!(mask_alpha > 0.0)) {
             return vec4<f32>(0.0);
         }
     }
@@ -1841,6 +1846,9 @@ fn fs_surface(input: SurfaceVarying) -> @location(0) vec4<f32> {
     let transform = TransformationMatrix(mat2x2<f32>(rows.xy, rows.zw), surface_locals.translation);
     let mask_alpha = window_space_mask_alpha(input.position.xy, surface_locals.content_mask,
         surface_locals.local_content_mask, transform);
+    if (!(mask_alpha > 0.0)) {
+        return vec4<f32>(0.0);
+    }
     if (surface_locals.kind != 0u) {
         let texture_size = vec2<f32>(textureDimensions(t_y, 0));
         var texel: vec4<f32>;

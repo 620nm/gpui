@@ -1237,8 +1237,17 @@ PathTileFragmentInput path_tile_vertex(uint vertex_id: SV_VertexID, uint tile_id
 
     PathTileFragmentInput output;
     output.position = to_device_position_impl(position);
-    bool simple_mask = !is_transformed(paint.transformation)
-        && !has_rounded_corners(paint.content_mask.corner_radii);
+    bool transformed = is_transformed(paint.transformation);
+    bool simple_mask = !has_rounded_corners(paint.content_mask.corner_radii);
+    if (transformed) {
+        float2x2 rotation_scale = paint.transformation.rotation_scale;
+        simple_mask = simple_mask
+            && rotation_scale._11 > 0.0
+            && rotation_scale._22 > 0.0
+            && rotation_scale._12 == 0.0
+            && rotation_scale._21 == 0.0
+            && !has_rounded_corners(paint.local_content_mask.corner_radii);
+    }
     output.tile_id = tile_index | (simple_mask ? SIMPLE_PRIMITIVE_FLAG : 0u);
     output.curve_box = float4(tile.curves_top_left, tile.curves_bottom_right);
     output.background = prepare_background(paint.color);
@@ -1328,7 +1337,7 @@ float4 path_tile_fragment(PathTileFragmentInput input): SV_Target {
         }
     }
 
-    if (is_transformed(paint.transformation)) {
+    if (!simple_mask && is_transformed(paint.transformation)) {
         if (has_rounded_corners(paint.local_content_mask.corner_radii)) {
             mask_alpha *= content_mask_alpha_transformed(
                 input.position.xy,
