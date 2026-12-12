@@ -152,6 +152,7 @@ impl DirectWriteTextSystem {
         let custom_font_set_builder = unsafe { components.factory.CreateFontSetBuilder()? };
         // SAFETY: The builder was created by this factory and is still alive.
         let custom_font_set = unsafe { custom_font_set_builder.CreateFontSet()? };
+        // SAFETY: The factory and its newly created set both outlive this call.
         let custom_font_collection = unsafe {
             components
                 .factory
@@ -355,34 +356,26 @@ impl DirectWriteState {
         components: &DirectWriteComponents,
         fonts: Vec<Cow<'static, [u8]>>,
     ) -> Result<()> {
-        for font_data in fonts {
-            match font_data {
-                Cow::Borrowed(data) => unsafe {
-                    let font_file = components
-                        .in_memory_loader
-                        .CreateInMemoryFontFileReference(
-                            &components.factory,
-                            data.as_ptr().cast(),
-                            data.len() as _,
-                            None,
-                        )?;
-                    self.custom_font_set_builder.AddFontFile(&font_file)?;
-                },
-                Cow::Owned(data) => unsafe {
-                    let font_file = components
-                        .in_memory_loader
-                        .CreateInMemoryFontFileReference(
-                            &components.factory,
-                            data.as_ptr().cast(),
-                            data.len() as _,
-                            None,
-                        )?;
-                    self.custom_font_set_builder.AddFontFile(&font_file)?;
-                },
+        for data in fonts {
+            let length = u32::try_from(data.len())?;
+            // SAFETY: The slice is valid for the call. With no owner object,
+            // DirectWrite copies the bytes before the slice can be dropped.
+            unsafe {
+                let font_file = components.in_memory_loader.CreateInMemoryFontFileReference(
+                    &components.factory,
+                    data.as_ptr().cast(),
+                    length,
+                    None,
+                )?;
+                self.custom_font_set_builder.AddFontFile(&font_file)?;
             }
         }
-        let set = unsafe { self.custom_font_set_builder.CreateFontSet()? };
-        let collection = unsafe { components.factory.CreateFontCollectionFromFontSet(&set)? };
+        // SAFETY: This state owns the builder and the factory that created it
+        // also creates the collection while the new set is still alive.
+        let collection = unsafe {
+            let set = self.custom_font_set_builder.CreateFontSet()?;
+            components.factory.CreateFontCollectionFromFontSet(&set)?
+        };
         self.custom_font_collection = collection;
 
         Ok(())
@@ -2227,8 +2220,10 @@ mod tests {
         );
         assert!(fonts.glyph_for_char(previous, 'l').is_some());
         fonts.font_id(&gpui::font("Lilex"))?;
-        fonts.add_fonts(vec![std::borrow::Cow::Borrowed(variable)])?;
-        assert_ne!(previous, fonts.font_id(&requested)?);
+        fonts.add_fonts(vec![std::borrow::Cow::Owned(variable.to_vec())])?;
+        let replacement = fonts.font_id(&requested)?;
+        assert_ne!(previous, replacement);
+        assert!(fonts.glyph_for_char(replacement, 'l').is_some());
         Ok(())
     }
 
