@@ -165,6 +165,21 @@ fn paths_and_surfaces_respect_rotated_clips() -> anyhow::Result<()> {
         window.paint_path(path.build().expect("valid rectangle"), gpui::red());
     }
 
+    fn with_scaled_clip(
+        window: &mut Window,
+        translation: [f32; 2],
+        paint: impl FnOnce(&mut Window),
+    ) {
+        let matrix = TransformationMatrix {
+            rotation_scale: [[1.5, 0.], [0., 1.5]],
+            translation,
+        };
+        let mask = ContentMask::new(Bounds::new(Point::default(), size(px(11.), px(11.))));
+        window.with_element_transformation(Some(matrix), |window| {
+            window.with_content_mask(Some(mask), paint);
+        });
+    }
+
     struct ClippedContent;
 
     impl Render for ClippedContent {
@@ -173,6 +188,12 @@ fn paths_and_surfaces_respect_rotated_clips() -> anyhow::Result<()> {
                 |_, _, _| {},
                 |bounds, _, window, _| {
                     window.paint_quad(gpui::fill(bounds, gpui::blue()));
+                    // Both fills extend beyond their identical 16.5 px clips.
+                    with_scaled_clip(window, [0., 0.], paint_red_path);
+                    with_scaled_clip(window, [64., 0.], |window| {
+                        window.paint_quad(gpui::fill(bounds, gpui::red()));
+                    });
+                    with_scaled_clip(window, [128.75, 0.75], paint_red_path);
                     let outer = Bounds::new(point(px(0.), px(18.)), size(px(384.), px(46.)));
                     window.with_content_mask(Some(ContentMask::new(outer)), |window| {
                         for (x, radius) in [(32., 0.), (160., 12.)] {
@@ -257,6 +278,19 @@ fn paths_and_surfaces_respect_rotated_clips() -> anyhow::Result<()> {
             check(276, 21, RED);
             check(340, 21, BLUE);
             check(355, 32, RED);
+            if scale == 1. {
+                // The right edge, bottom edge and corner run through pixel centers.
+                let edges = |x: u32| {
+                    [(16, 8), (8, 16), (16, 16)].map(|(dx, y)| image.get_pixel(x + dx, y).0)
+                };
+                assert_eq!(edges(64), [RED; 3]);
+                assert_eq!(edges(0), edges(64));
+                check(17, 8, BLUE);
+                check(8, 17, BLUE);
+                // The shifted clip ends at (145.25, 17.25), short of the next centers.
+                check(145, 8, BLUE);
+                check(136, 17, BLUE);
+            }
             if scale == 1.25 {
                 // The local left edge lands at 343.75, inside the outward-snapped window mask.
                 assert_pixel(&image, 343, 40, BLUE);
