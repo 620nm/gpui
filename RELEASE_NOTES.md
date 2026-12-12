@@ -105,6 +105,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 - gpui_platform_web: Refresh the hidden IME text when an editable input loses focus so the keyboard no longer sees stale text.
 - gpui_platform_web: Preserve fractional pointer coordinates for hit testing and touch predictions.
 - gpui_platform_linux: Retry failed Wayland renders with increasing delays so windows recover without waiting for another resize.
+- gpui_platform_linux: Retry a failed Wayland frame as soon as the window is configured, and treat a lost or outdated surface as a failed frame, so a window recovers without waiting out the retry delay.
 - gpui_renderer_wgpu: Recover when the GPU fails to allocate a depth texture so a window can draw again without another resize.
 - gpui_renderer_wgpu: Fetch custom surface texels directly when the texture matches its visible device size to prevent color bleed between adjacent pixels.
 - gpui_renderer_wgpu: Report custom surface allocation failures before GPU validation errors caused by the failed allocation.
