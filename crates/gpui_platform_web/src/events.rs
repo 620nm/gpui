@@ -1,4 +1,4 @@
-use gpui_util::collections::FxHashMap;
+use gpui_util::collections::{FxHashMap, FxHashSet};
 use std::rc::Rc;
 
 use gpui::{
@@ -26,6 +26,7 @@ pub struct WebEventListeners {
 pub(crate) struct EventListenerHandle {
     target: web_sys::EventTarget,
     event_name: &'static str,
+    capture: bool,
     closure: Closure<dyn FnMut(JsValue)>,
 }
 
@@ -42,6 +43,30 @@ impl EventListenerHandle {
         Self {
             target: target.clone(),
             event_name,
+            capture: false,
+            closure,
+        }
+    }
+
+    /// Registers for the capture phase, so the handler sees the event before
+    /// any listener on the path to its target can stop its propagation.
+    fn add_capture(
+        target: &web_sys::EventTarget,
+        event_name: &'static str,
+        handler: impl FnMut(JsValue) + 'static,
+    ) -> Self {
+        let closure = Closure::<dyn FnMut(JsValue)>::new(handler);
+        if let Err(error) = target.add_event_listener_with_callback_and_bool(
+            event_name,
+            closure.as_ref().unchecked_ref(),
+            true,
+        ) {
+            log::warn!("Failed to capture {event_name}: {error:?}");
+        }
+        Self {
+            target: target.clone(),
+            event_name,
+            capture: true,
             closure,
         }
     }
@@ -70,6 +95,7 @@ impl EventListenerHandle {
         Self {
             target: target.clone(),
             event_name,
+            capture: false,
             closure,
         }
     }
@@ -78,9 +104,10 @@ impl EventListenerHandle {
 impl Drop for EventListenerHandle {
     fn drop(&mut self) {
         self.target
-            .remove_event_listener_with_callback(
+            .remove_event_listener_with_callback_and_bool(
                 self.event_name,
                 self.closure.as_ref().unchecked_ref(),
+                self.capture,
             )
             .ok();
     }
@@ -159,6 +186,7 @@ impl WebWindowInner {
             self.register_drop(),
             self.register_key_down(),
             self.register_key_up(),
+            self.register_key_up_elsewhere(),
             self.register_before_input(),
             self.register_input(),
             self.register_paste(),
@@ -719,6 +747,15 @@ impl WebWindowInner {
         self.listen_input("keydown", move |event: JsValue| {
             let event: web_sys::KeyboardEvent = event.unchecked_into();
 
+            // Recorded before any early return, modifiers included, so that
+            // `register_key_up_elsewhere` can release every key that went
+            // down here. Virtual keyboards may report no code at all.
+            let code = event.code();
+            let physical_key = PhysicalKey::from_code(&code);
+            if !code.is_empty() {
+                this.keys_down.borrow_mut().insert(code);
+            }
+
             let modifiers = modifiers_from_keyboard_event(&event, this.is_mac);
             let capslock = capslock_from_keyboard_event(&event);
 
@@ -762,7 +799,7 @@ impl WebWindowInner {
                 keystroke,
                 is_held,
                 prefer_character_input: false,
-                physical_key: PhysicalKey::from_code(&event.code()),
+                physical_key,
             }));
 
             if let Some(result) = result {
@@ -798,41 +835,79 @@ impl WebWindowInner {
         let this = Rc::clone(self);
         self.listen_input("keyup", move |event: JsValue| {
             let event: web_sys::KeyboardEvent = event.unchecked_into();
-
-            let modifiers = modifiers_from_keyboard_event(&event, this.is_mac);
-            let capslock = capslock_from_keyboard_event(&event);
-
-            if this.update_modifiers(modifiers, capslock) {
-                this.dispatch_input(PlatformInput::ModifiersChanged(ModifiersChangedEvent {
-                    modifiers,
-                    capslock,
-                }));
-            }
-
-            let key = dom_key_to_gpui_key(&event);
-
-            if is_modifier_only_key(&key) {
-                return;
-            }
-
-            let key_char = compute_key_char(&event, &key, &modifiers);
-
-            let keystroke = Keystroke {
-                modifiers: keystroke_modifiers(&key, modifiers),
-                key,
-                key_char,
-            };
-
-            let result = this.dispatch_input(PlatformInput::KeyUp(KeyUpEvent {
-                keystroke,
-                physical_key: PhysicalKey::from_code(&event.code()),
-            }));
-            if let Some(result) = result {
-                if !result.propagate {
-                    event.prevent_default();
-                }
+            let code = event.code();
+            if let Some(result) = this.dispatch_key_up(&event, &code)
+                && !result.propagate
+            {
+                event.prevent_default();
             }
         })
+    }
+
+    /// While the page keeps focus, clicking page content outside the canvas
+    /// moves focus away from the hidden input, so the release of a key held
+    /// at that moment goes to another element and the window would report
+    /// the key (or modifier) as held until it is pressed again. Watching the
+    /// whole page catches those releases. Releases at the hidden input are
+    /// left to `register_key_up`, which runs after this capture listener.
+    fn register_key_up_elsewhere(self: &Rc<Self>) -> EventListenerHandle {
+        let this = Rc::clone(self);
+        EventListenerHandle::add_capture(
+            self.browser_window.as_ref(),
+            "keyup",
+            move |event: JsValue| {
+                let event: web_sys::KeyboardEvent = event.unchecked_into();
+                let at_input = event
+                    .target()
+                    .is_some_and(|target| target == *this.ime_mirror.event_target());
+                if at_input {
+                    return;
+                }
+                let code = event.code();
+                if this.keys_down.borrow().contains(&code) {
+                    this.dispatch_key_up(&event, &code);
+                }
+            },
+        )
+    }
+
+    fn dispatch_key_up(
+        &self,
+        event: &web_sys::KeyboardEvent,
+        code: &str,
+    ) -> Option<DispatchEventResult> {
+        let key = dom_key_to_gpui_key(event);
+        release_key(
+            &mut self.keys_down.borrow_mut(),
+            code,
+            self.is_mac && key == "platform",
+        );
+        let modifiers = modifiers_from_keyboard_event(event, self.is_mac);
+        let capslock = capslock_from_keyboard_event(event);
+
+        if self.update_modifiers(modifiers, capslock) {
+            self.dispatch_input(PlatformInput::ModifiersChanged(ModifiersChangedEvent {
+                modifiers,
+                capslock,
+            }));
+        }
+
+        if is_modifier_only_key(&key) {
+            return None;
+        }
+
+        let key_char = compute_key_char(event, &key, &modifiers);
+
+        let keystroke = Keystroke {
+            modifiers: keystroke_modifiers(&key, modifiers),
+            key,
+            key_char,
+        };
+
+        self.dispatch_input(PlatformInput::KeyUp(KeyUpEvent {
+            keystroke,
+            physical_key: PhysicalKey::from_code(code),
+        }))
     }
 
     /// Imports IME edits from the hidden input into the app.
@@ -1373,6 +1448,28 @@ fn keystroke_modifiers(key: &str, mut modifiers: Modifiers) -> Modifiers {
     modifiers
 }
 
+fn release_key(keys: &mut FxHashSet<String>, code: &str, command_released: bool) {
+    keys.remove(code);
+    // macOS browsers can omit keyup for keys released while Command is held.
+    // Forget those keys so a later release in another element stays there.
+    if command_released {
+        keys.retain(|code| {
+            matches!(
+                code.as_str(),
+                "ShiftLeft"
+                    | "ShiftRight"
+                    | "ControlLeft"
+                    | "ControlRight"
+                    | "AltLeft"
+                    | "AltRight"
+                    | "MetaLeft"
+                    | "MetaRight"
+                    | "CapsLock"
+            )
+        });
+    }
+}
+
 fn is_modifier_only_key(key: &str) -> bool {
     matches!(
         key,
@@ -1492,6 +1589,31 @@ fn mouse_position_in_element(event: &web_sys::MouseEvent) -> Point<Pixels> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn key_release_preserves_other_held_keys() {
+        let mut keys = FxHashSet::default();
+        keys.insert("KeyW".to_owned());
+        keys.insert("ShiftLeft".to_owned());
+        release_key(&mut keys, "KeyW", false);
+        assert!(!keys.contains("KeyW"));
+        assert!(keys.contains("ShiftLeft"));
+        release_key(&mut keys, "KeyW", false);
+        release_key(&mut keys, "ShiftLeft", false);
+        assert!(keys.is_empty());
+    }
+
+    #[test]
+    fn command_release_forgets_missing_keyups_but_preserves_modifiers() {
+        let mut keys = FxHashSet::default();
+        for code in ["KeyW", "ShiftLeft", "MetaLeft"] {
+            keys.insert(code.to_owned());
+        }
+        release_key(&mut keys, "MetaLeft", true);
+        assert!(!keys.contains("KeyW"));
+        assert!(!keys.contains("MetaLeft"));
+        assert!(keys.contains("ShiftLeft"));
+    }
 
     #[test]
     fn browser_pointer_id_reuse_gets_a_new_touch_id() {
