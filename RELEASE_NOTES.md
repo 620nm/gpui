@@ -55,6 +55,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 - gpui_platform_linux: X11 delivers touchscreen input to touch listeners and the gesture recognizer on servers supporting XInput 2.2 or later.
 - gpui_platform_linux: Wayland delivers touchscreen input to touch listeners and the gesture recognizer.
 - gpui_platform_linux: Request the Wayland password purpose and hidden-text and sensitive-data hints for secret text fields.
+- gpui_platform_web: Expose the canvas accessibility tree and supported actions to screen readers through an “Enable accessibility” button.
 - gpui: `gpui::queue` and its `PriorityQueueSender` and `PriorityQueueReceiver` re-exports are available on every target. They were limited to Windows, Linux, FreeBSD and the web unless the `test-support` or `bench-support` feature was on. ([#398](https://github.com/zed-industries/gpui/pull/398))
 - gpui: Add `MissingGlyph::for_text_indices`, which turns the text indices of glyphs that exhausted font fallback into one report per grapheme cluster, for platform text systems that implement `set_missing_glyph_sink`. ([#385](https://github.com/zed-industries/gpui/pull/385))
 - gpui_platform_macos, gpui_platform_windows: `App::on_missing_glyphs` reports graphemes no font covers, as it already did on Linux and the web. Core Text counts glyphs drawn from its LastResort placeholder font as missing. ([#385](https://github.com/zed-industries/gpui/pull/385))

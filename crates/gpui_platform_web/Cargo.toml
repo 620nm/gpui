@@ -26,6 +26,7 @@ unicode-script.workspace = true
 unicode-segmentation.workspace = true
 
 [target.'cfg(target_family = "wasm")'.dependencies]
+accesskit.workspace = true
 gpui.workspace = true
 gpui_util.workspace = true
 gpui_scheduler.workspace = true
@@ -64,6 +65,7 @@ web-sys = { workspace = true, features = [
     "Element",
     "EventTarget",
     "File",
+    "FocusEvent",
     "FocusOptions",
     "HtmlCanvasElement",
     "HtmlElement",
@@ -91,6 +93,7 @@ web-sys = { workspace = true, features = [
     "ResizeObserverOptions",
     "Screen",
     "Storage",
+    "Text",
     "TextMetrics",
     "VisualViewport",
     "Headers",
@@ -104,9 +107,11 @@ web-sys = { workspace = true, features = [
 ] }
 
 [dev-dependencies]
+accesskit.workspace = true
 anyhow.workspace = true
 gpui.workspace = true
 gpui_util.workspace = true
+log.workspace = true
 smallvec.workspace = true
 
 [package.metadata.cargo-shear]
