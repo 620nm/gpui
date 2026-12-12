@@ -260,13 +260,15 @@ fn load_path_curve(index: u32) -> PathCurve {
 }
 
 fn load_path_paint(index: u32) -> PathPaint {
-    var cursor = instance_cursor((globals.path_paint_base + index) * 32u);
+    var cursor = instance_cursor((globals.path_paint_base + index) * 46u);
     return PathPaint(
         read_bounds(&cursor),
         read_content_mask(&cursor),
         read_background(&cursor),
         read_word(&cursor),
         read_word(&cursor),
+        read_transformation(&cursor),
+        read_content_mask(&cursor),
     );
 }
 

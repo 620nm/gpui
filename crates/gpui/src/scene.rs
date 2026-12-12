@@ -1335,6 +1335,9 @@ pub struct PaintSurface {
     pub order: DrawOrder,
     pub bounds: Bounds<ScaledPixels>,
     pub content_mask: ContentMask<ScaledPixels>,
+    /// Maps the local clip to the window. The destination is already in window space.
+    pub transformation: TransformationMatrix,
+    pub local_content_mask: ContentMask<ScaledPixels>,
     /// The element opacity the surface was painted with. The wgpu renderer
     /// applies it to custom surfaces; the Metal renderer draws CoreVideo
     /// surfaces opaque and ignores it.
@@ -1399,7 +1402,13 @@ pub struct PathPaint {
     pub color: Background,
     pub even_odd: PaddedBool32,
     pub pad: u32, // align to 8 bytes
+    /// Maps the local clip to the window. Path tiles are already in window space.
+    pub transformation: TransformationMatrix,
+    pub local_content_mask: ContentMask<ScaledPixels>,
 }
+
+// Shared with Metal, D3D11 and both wgpu instance transports.
+const _: () = assert!(size_of::<PathPaint>() == 184);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[repr(C)]
@@ -1434,6 +1443,24 @@ impl PaintedPath {
         content_mask: ContentMask<Pixels>,
         color: Background,
     ) -> Self {
+        Self::new_with_clip(
+            path,
+            scale_factor,
+            content_mask,
+            color,
+            TransformationMatrix::unit(),
+            ContentMask::default(),
+        )
+    }
+
+    pub(crate) fn new_with_clip(
+        path: Path,
+        scale_factor: f32,
+        content_mask: ContentMask<Pixels>,
+        color: Background,
+        transformation: TransformationMatrix,
+        local_content_mask: ContentMask<ScaledPixels>,
+    ) -> Self {
         let content_mask = content_mask.scale(scale_factor);
         let mut tiles = path.bin(scale_factor);
         tiles.retain_visible(content_mask.bounds);
@@ -1443,6 +1470,8 @@ impl PaintedPath {
             color,
             even_odd: path.even_odd().into(),
             pad: 0,
+            transformation,
+            local_content_mask,
         };
         Self {
             order: 0,

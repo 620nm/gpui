@@ -953,9 +953,8 @@ pub struct ElementTransformation {
 
 impl ElementTransformation {
     fn window_clip_for(&self, mask: ContentMask<Pixels>) -> ContentMask<Pixels> {
-        // Use a single window-space clip when a child transform replaces the local
-        // mask or a primitive has no local mask. Primitives with both masks must
-        // keep the corners separate to avoid applying antialiasing twice.
+        // A child transform replaces the local mask, leaving one window-space
+        // clip for its ancestors. Keep the corners when this can be done exactly.
         let bounds = transform_bounds(&self.local_to_window, mask.bounds);
         let [[xx, xy], [yx, yy]] = self.local_to_window.rotation_scale;
         let transformed = if xy == 0. && yx == 0. && xx == yy && xx > 0. {
@@ -5752,14 +5751,6 @@ impl Window {
         }
     }
 
-    fn window_space_paint_mask(&self) -> ContentMask<Pixels> {
-        let mask = self.content_mask();
-        match &self.element_transformation {
-            Some(transformation) => transformation.window_clip_for(mask),
-            None => mask,
-        }
-    }
-
     /// The current element transformation in device pixels, as primitives are drawn with it.
     fn scaled_element_transformation(&self) -> TransformationMatrix {
         let Some(transformation) = &self.element_transformation else {
@@ -6265,19 +6256,23 @@ impl Window {
         self.invalidator.debug_assert_paint();
 
         let scale_factor = self.scale_factor();
-        let content_mask = self.window_space_paint_mask();
+        let content_mask = self.window_content_mask();
         let opacity = self.element_opacity();
         let color: Background = color.into();
         let path = match &self.element_transformation {
             Some(transformation) => path.transformed(&transformation.local_to_window),
             None => path,
         };
-        self.next_frame.scene.insert_primitive(PaintedPath::new(
-            path,
-            scale_factor,
-            content_mask,
-            color.opacity(opacity),
-        ));
+        self.next_frame
+            .scene
+            .insert_primitive(PaintedPath::new_with_clip(
+                path,
+                scale_factor,
+                content_mask,
+                color.opacity(opacity),
+                self.scaled_element_transformation(),
+                self.content_mask().scale(scale_factor),
+            ));
     }
 
     /// Paint an underline into the scene for the next frame at the current z-index.
@@ -6754,19 +6749,7 @@ impl Window {
         bounds: Bounds<Pixels>,
         image_buffer: CFRetained<CVPixelBuffer>,
     ) {
-        use crate::PaintSurface;
-
-        self.invalidator.debug_assert_paint();
-
-        let bounds = self.snap_bounds(bounds);
-        let content_mask = self.snap_content_mask(self.window_space_paint_mask());
-        self.next_frame.scene.insert_primitive(PaintSurface {
-            order: 0,
-            bounds,
-            content_mask,
-            opacity: self.element_opacity(),
-            source: crate::SurfaceSource::Surface(image_buffer),
-        });
+        self.paint_surface_source(bounds, crate::SurfaceSource::Surface(image_buffer));
     }
 
     /// Paint a surface whose content the window's renderer obtains from
@@ -6778,16 +6761,21 @@ impl Window {
     ///
     /// This method should only be called as part of the paint phase of element drawing.
     pub fn paint_custom_surface(&mut self, bounds: Bounds<Pixels>, surface: crate::CustomSurface) {
+        self.paint_surface_source(bounds, crate::SurfaceSource::Custom(surface));
+    }
+
+    fn paint_surface_source(&mut self, bounds: Bounds<Pixels>, source: crate::SurfaceSource) {
         self.invalidator.debug_assert_paint();
 
-        let bounds = self.snap_bounds(bounds);
-        let content_mask = self.snap_content_mask(self.window_space_paint_mask());
         self.next_frame.scene.insert_primitive(crate::PaintSurface {
             order: 0,
-            bounds,
-            content_mask,
+            bounds: self.snap_bounds(bounds),
+            content_mask: self.snapped_content_mask(),
+            transformation: self.scaled_element_transformation(),
+            // Snapping before the transform would magnify rounding errors at fractional scales.
+            local_content_mask: self.content_mask().scale(self.scale_factor()),
             opacity: self.element_opacity(),
-            source: crate::SurfaceSource::Custom(surface),
+            source,
         });
     }
 
@@ -12814,8 +12802,14 @@ mod tests {
             let bounds = Bounds::new(point(px(10.), px(10.)), size(px(40.), px(40.)));
             let destination = Bounds::new(point(px(60.), px(40.)), size(px(80.), px(80.)));
             let mask = ContentMask::rounded(bounds, Corners::all(px(12.)));
-            let expected =
-                window.snap_content_mask(ContentMask::rounded(destination, Corners::all(px(24.))));
+            let expected = window.snap_content_mask(ContentMask::new(destination));
+            let local_mask = mask.scale(window.scale_factor());
+            let scaled_matrix = TransformationMatrix {
+                translation: matrix
+                    .translation
+                    .map(|value| value * window.scale_factor()),
+                ..matrix
+            };
             window.next_frame.scene.clear();
             window.with_element_transformation(Some(matrix), |window| {
                 window.with_content_mask(Some(mask), |window| {
@@ -12842,6 +12836,10 @@ mod tests {
             assert_eq!(surface.bounds, expected.bounds);
             assert_eq!(surface.content_mask, expected);
             assert_eq!(paints[0].content_mask, expected);
+            assert_eq!(surface.transformation, scaled_matrix);
+            assert_eq!(paints[0].transformation, scaled_matrix);
+            assert_eq!(surface.local_content_mask, local_mask);
+            assert_eq!(paints[0].local_content_mask, local_mask);
         });
     }
 
