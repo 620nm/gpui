@@ -148,6 +148,17 @@ try {
     await insert("Hello ©");
     await delay(200);
     assert.equal(await evaluate("canvasCalls.length"), 0, "Bundled glyphs should not use Canvas");
+    const mirrorBounds = () => evaluate(`(async () => {
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        const mirror = document.querySelector("textarea");
+        const { left, top, height } = mirror.getBoundingClientRect();
+        return { left, top, height, pointerEvents: getComputedStyle(mirror).pointerEvents };
+    })()`);
+    const afterText = await mirrorBounds();
+    assert.equal(afterText.pointerEvents, "none", "The IME mirror must not intercept canvas clicks");
+    assert.ok(afterText.top > 0 && afterText.height > 1, "The mirror should cover the input line");
+    await key("ArrowLeft");
+    assert.ok((await mirrorBounds()).left < afterText.left, "The IME mirror should follow the caret");
     await key("a", true);
     await insert("😀😀😀");
     await delay(200);
