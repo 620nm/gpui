@@ -37,11 +37,7 @@ fn create_surface_texture(
 }
 
 #[cfg(target_os = "linux")]
-fn clear_view(
-    encoder: &mut wgpu::CommandEncoder,
-    view: &wgpu::TextureView,
-    color: wgpu::Color,
-) {
+fn clear_view(encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, color: wgpu::Color) {
     encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some("test_surface_clear"),
         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
