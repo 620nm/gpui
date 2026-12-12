@@ -86,7 +86,6 @@ renames **Unreleased** to the version and date, and starts a new empty
 ### Fixed
 
 - gpui: Preserve rounded parent clips through nested transforms and smooth rotated corners in local coordinates.
-
 - gpui_platform_linux: Preserve rapid X11 key releases and suppress only adjacent legacy repeat pairs.
 - gpui_platform_web: Deliver key and modifier releases after focus moves elsewhere on the page, including physical positions for keys pressed in GPUI.
 - gpui_platform_linux: Report repeated key presses through `KeyDownEvent::is_held` on X11 and forget held keys on focus loss.
@@ -107,6 +106,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 - gpui: Keep text, emoji and SVGs sharp when an element is scaled up.
 - gpui: Clip primitives to the rotated edges of their element as well as the window clip.
 - gpui: Keep nested clips inside rounded corners when masks intersect or adjacent border widths differ.
+- gpui: Refresh primary and fallback font selections after adding faces on Apple platforms and Windows, and reuse restored system fonts after repeated replacements on Linux, FreeBSD and the web.
 - gpui: Fix the FreeBSD dispatcher build.
 - gpui_platform_apple: Shape characters a font lacks with the fonts it lists as fallbacks on macOS and iOS when the app added those fonts with `add_fonts`. Core Text looked fallback families up only among installed fonts and used a system font instead. ([#380](https://github.com/zed-industries/gpui/pull/380))
 - gpui_renderer_wgpu: Shape characters a font lacks with the fonts it lists as fallbacks on Linux and the web. ASCII characters went to a system font instead, and so did characters only a fallback family's other faces cover, such as a glyph only its Bold face has. ([#380](https://github.com/zed-industries/gpui/pull/380))
