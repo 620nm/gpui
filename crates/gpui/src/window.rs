@@ -12813,10 +12813,8 @@ mod tests {
             let bounds = Bounds::new(point(px(10.), px(10.)), size(px(40.), px(40.)));
             let destination = Bounds::new(point(px(60.), px(40.)), size(px(80.), px(80.)));
             let mask = ContentMask::rounded(bounds, Corners::all(px(12.)));
-            let expected = window.snap_content_mask(ContentMask::rounded(
-                destination,
-                Corners::all(px(24.)),
-            ));
+            let expected =
+                window.snap_content_mask(ContentMask::rounded(destination, Corners::all(px(24.))));
             window.next_frame.scene.clear();
             window.with_element_transformation(Some(matrix), |window| {
                 window.with_content_mask(Some(mask), |window| {
