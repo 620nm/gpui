@@ -952,9 +952,10 @@ pub struct ElementTransformation {
 }
 
 impl ElementTransformation {
-    fn clip_for_child(&self, mask: ContentMask<Pixels>) -> ContentMask<Pixels> {
-        // Only promote local corners when a child transform replaces the local mask.
-        // Otherwise the shader would apply the same antialiased edge twice.
+    fn window_clip_for(&self, mask: ContentMask<Pixels>) -> ContentMask<Pixels> {
+        // Use a single window-space clip when a child transform replaces the local
+        // mask or a primitive has no local mask. Primitives with both masks must
+        // keep the corners separate to avoid applying antialiasing twice.
         let bounds = transform_bounds(&self.local_to_window, mask.bounds);
         let [[xx, xy], [yx, yy]] = self.local_to_window.rotation_scale;
         let transformed = if xy == 0. && yx == 0. && xx == yy && xx > 0. {
@@ -5622,7 +5623,7 @@ impl Window {
         let (local_to_window, window_clip) = match &self.element_transformation {
             Some(parent) => (
                 parent.local_to_window.compose(transformation),
-                parent.clip_for_child(self.content_mask()),
+                parent.window_clip_for(self.content_mask()),
             ),
             None => (transformation, self.content_mask()),
         };
@@ -5748,6 +5749,14 @@ impl Window {
                     )))
             }
             None => content_mask,
+        }
+    }
+
+    fn window_space_paint_mask(&self) -> ContentMask<Pixels> {
+        let mask = self.content_mask();
+        match &self.element_transformation {
+            Some(transformation) => transformation.window_clip_for(mask),
+            None => mask,
         }
     }
 
@@ -6256,7 +6265,7 @@ impl Window {
         self.invalidator.debug_assert_paint();
 
         let scale_factor = self.scale_factor();
-        let content_mask = self.window_content_mask();
+        let content_mask = self.window_space_paint_mask();
         let opacity = self.element_opacity();
         let color: Background = color.into();
         let path = match &self.element_transformation {
@@ -6750,7 +6759,7 @@ impl Window {
         self.invalidator.debug_assert_paint();
 
         let bounds = self.snap_bounds(bounds);
-        let content_mask = self.snapped_content_mask();
+        let content_mask = self.snap_content_mask(self.window_space_paint_mask());
         self.next_frame.scene.insert_primitive(PaintSurface {
             order: 0,
             bounds,
@@ -6763,12 +6772,16 @@ impl Window {
     /// Paint a surface whose content the window's renderer obtains from
     /// `surface` when it draws the frame, filling `bounds`, at the current z-index.
     ///
+    /// Supply the final destination in logical window coordinates. The producer
+    /// draws at that size. Element transformations affect the clip but do not
+    /// reposition the destination or transform the texture a second time.
+    ///
     /// This method should only be called as part of the paint phase of element drawing.
     pub fn paint_custom_surface(&mut self, bounds: Bounds<Pixels>, surface: crate::CustomSurface) {
         self.invalidator.debug_assert_paint();
 
         let bounds = self.snap_bounds(bounds);
-        let content_mask = self.snapped_content_mask();
+        let content_mask = self.snap_content_mask(self.window_space_paint_mask());
         self.next_frame.scene.insert_primitive(crate::PaintSurface {
             order: 0,
             bounds,
@@ -12788,6 +12801,49 @@ mod tests {
                 assert!(snapped.bounds.is_empty());
                 assert_eq!(snapped.corner_radii, Corners::default());
             });
+        });
+    }
+
+    #[gpui::test]
+    fn paths_and_window_space_surfaces_keep_scaled_rounded_clips(cx: &mut TestAppContext) {
+        test_paint_at_scales(cx, |window| {
+            let matrix = TransformationMatrix {
+                rotation_scale: [[2., 0.], [0., 2.]],
+                translation: [40., 20.],
+            };
+            let bounds = Bounds::new(point(px(10.), px(10.)), size(px(40.), px(40.)));
+            let destination = Bounds::new(point(px(60.), px(40.)), size(px(80.), px(80.)));
+            let mask = ContentMask::rounded(bounds, Corners::all(px(12.)));
+            let expected = window.snap_content_mask(ContentMask::rounded(
+                destination,
+                Corners::all(px(24.)),
+            ));
+            window.next_frame.scene.clear();
+            window.with_element_transformation(Some(matrix), |window| {
+                window.with_content_mask(Some(mask), |window| {
+                    let mut builder = crate::PathBuilder::fill();
+                    builder.move_to(bounds.origin);
+                    builder.line_to(bounds.top_right());
+                    builder.line_to(bounds.bottom_right());
+                    builder.line_to(bounds.bottom_left());
+                    builder.close();
+                    window.paint_path(builder.build().expect("valid rectangle"), crate::blue());
+                    window.paint_custom_surface(destination, crate::CustomSurface::new(()));
+                });
+            });
+
+            let scene = &window.next_frame.scene;
+            let mut paints = Vec::new();
+            let [path] = scene.paths.as_slice() else {
+                panic!("expected one visible path")
+            };
+            path.append_to(&mut paints, &mut Vec::new(), &mut Vec::new());
+            let [surface] = scene.surfaces.as_slice() else {
+                panic!("expected one visible surface")
+            };
+            assert_eq!(surface.bounds, expected.bounds);
+            assert_eq!(surface.content_mask, expected);
+            assert_eq!(paints[0].content_mask, expected);
         });
     }
 
