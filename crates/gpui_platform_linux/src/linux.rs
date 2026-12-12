@@ -52,3 +52,81 @@ pub fn current_platform(headless: bool) -> Rc<dyn gpui::Platform> {
 pub fn linux_platform(allowed_modes: WindowingModes) -> Rc<dyn gpui::Platform> {
     Rc::new(LinuxPlatform::new(allowed_modes))
 }
+
+#[cfg(any(feature = "wayland", feature = "x11"))]
+fn filter_window_input(input: gpui::PlatformInput, blocked: bool) -> Option<gpui::PlatformInput> {
+    use gpui::{PlatformInput, TouchPhase};
+
+    if !blocked {
+        return Some(input);
+    }
+
+    // A touch may have started before the dialog opened. Retire its ID
+    // without letting a release trigger a tap behind the dialog.
+    let PlatformInput::Touch(mut touch) = input else {
+        return None;
+    };
+    match touch.phase {
+        TouchPhase::Started | TouchPhase::Moved => None,
+        TouchPhase::Ended | TouchPhase::Cancelled => {
+            touch.phase = TouchPhase::Cancelled;
+            Some(PlatformInput::Touch(touch))
+        }
+    }
+}
+
+#[cfg(all(test, any(feature = "wayland", feature = "x11")))]
+mod tests {
+    use super::filter_window_input;
+    use gpui::{
+        PlatformInput, TestAppContext, TouchEvent, TouchId, TouchPhase, Window, div, point,
+        prelude::*, px,
+    };
+
+    struct TapTarget(usize);
+
+    impl Render for TapTarget {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .id("target")
+                .on_click(cx.listener(|this, _, _, _| this.0 += 1))
+        }
+    }
+
+    #[gpui::test]
+    fn a_touch_ending_behind_a_dialog_does_not_block_the_next_tap(cx: &mut TestAppContext) {
+        let (target, cx) = cx.add_window_view(|_, _| TapTarget(0));
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            for (index, termination) in [TouchPhase::Ended, TouchPhase::Cancelled]
+                .into_iter()
+                .enumerate()
+            {
+                let first = TouchId(index as u64 * 2);
+                let next = TouchId(first.0 + 1);
+                for (id, phase, blocked) in [
+                    (first, TouchPhase::Started, false),
+                    (first, termination, true),
+                    (next, TouchPhase::Started, false),
+                    (next, TouchPhase::Ended, false),
+                ] {
+                    let input = PlatformInput::Touch(TouchEvent {
+                        id,
+                        phase,
+                        position: point(px(10.), px(10.)),
+                        predicted_position: None,
+                        force: None,
+                    });
+                    if let Some(input) = filter_window_input(input, blocked) {
+                        window.dispatch_event(input, cx);
+                    }
+                    if blocked {
+                        assert_eq!(target.read(cx).0, index, "blocked touch produced a tap");
+                    }
+                }
+                assert_eq!(target.read(cx).0, index + 1, "next tap was lost");
+            }
+        });
+    }
+}
