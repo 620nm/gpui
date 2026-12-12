@@ -1858,7 +1858,9 @@ mod tests {
             grayscale: false.into(),
             opacity: 1.0,
             bounds,
-            content_mask: ContentMask { bounds },
+            content_mask: ContentMask::new(bounds),
+            local_content_mask: ContentMask::new(bounds),
+            transformation: gpui::TransformationMatrix::unit(),
             corner_radii: Corners::default(),
         });
         scene.finish();
