@@ -1193,6 +1193,22 @@ impl WaylandWindowStatePtr {
         }
     }
 
+    /// Retries a frame the renderer failed now rather than at the end of its
+    /// backoff: a configure changes what the frame allocates, so it may succeed.
+    fn end_render_failure_backoff(&self) {
+        let mut state = self.state.borrow_mut();
+        if self.frame_loop.get() != FrameLoop::RetryScheduled
+            || state.consecutive_render_failures == 0
+        {
+            return;
+        }
+        state.consecutive_render_failures = 0;
+        drop(state);
+        // The armed retry timer then does nothing, or runs a later retry early.
+        self.frame_loop.set(FrameLoop::Scheduled);
+        self.frame_ping.ping();
+    }
+
     fn request_redraw(&self) {
         self.state.borrow_mut().redraw_requested = true;
         self.schedule_frame();
@@ -1318,6 +1334,7 @@ impl WaylandWindowStatePtr {
                 self.frame(None, FrameRequestSource::NativeCallback);
             } else {
                 self.request_redraw();
+                self.end_render_failure_backoff();
             }
         }
     }
