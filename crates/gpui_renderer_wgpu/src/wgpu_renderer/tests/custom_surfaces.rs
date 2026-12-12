@@ -129,9 +129,7 @@ fn custom_surface(
     gpui::PaintSurface {
         order: 0,
         bounds: scaled_bounds(x, width),
-        content_mask: ContentMask {
-            bounds: scaled_bounds(x, mask_width),
-        },
+        content_mask: ContentMask::new(scaled_bounds(x, mask_width)),
         opacity,
         source: gpui::SurfaceSource::Custom(surface),
     }
