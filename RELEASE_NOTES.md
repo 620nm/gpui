@@ -72,6 +72,8 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Fixed
 
+- gpui_platform_linux: Preserve rapid X11 key releases and suppress only adjacent legacy repeat pairs.
+
 - gpui_platform_linux: Report repeated key presses through `KeyDownEvent::is_held` on X11 and forget held keys on focus loss.
 - gpui: Fix the FreeBSD dispatcher build.
 - gpui_platform_apple: Shape characters a font lacks with the fonts it lists as fallbacks on macOS and iOS when the app added those fonts with `add_fonts`. Core Text looked fallback families up only among installed fonts and used a system font instead. ([#380](https://github.com/zed-industries/gpui/pull/380))
