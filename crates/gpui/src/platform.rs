@@ -2689,6 +2689,11 @@ pub struct TextInputConfiguration {
     pub suggestions: bool,
     /// The action advertised on a software keyboard's confirm ("enter") key.
     pub input_action: TextInputAction,
+    /// Whether the entered text is secret, such as a password.
+    ///
+    /// Requests password entry from supported platforms. The handler remains
+    /// responsible for masking the text it draws.
+    pub secret: bool,
 }
 
 /// Automatic capitalization applied by software keyboards.
