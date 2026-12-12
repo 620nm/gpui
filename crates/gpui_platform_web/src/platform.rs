@@ -578,6 +578,7 @@ impl Platform for WebPlatform {
             CursorStyle::Arrow => "default",
             CursorStyle::IBeam => "text",
             CursorStyle::Crosshair => "crosshair",
+            CursorStyle::Move => "move",
             CursorStyle::ClosedHand => "grabbing",
             CursorStyle::OpenHand => "grab",
             CursorStyle::PointingHand => "pointer",
