@@ -753,8 +753,8 @@ pub trait Styled: Sized {
     /// elements paint and where they take mouse input, but not where they are laid out.
     /// The transformation's alpha multiplies the element's opacity.
     ///
-    /// Native views and video surfaces aren't transformed, and mouse events still report
-    /// positions in window coordinates.
+    /// Native views and surfaces keep their window-space destinations. Mouse events
+    /// also report positions in window coordinates.
     fn transform(mut self, transformation: Transformation) -> Self {
         self.style().transformation = Some(transformation);
         self

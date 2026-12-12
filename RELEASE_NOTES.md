@@ -85,6 +85,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Fixed
 
+- gpui: Keep rounded clips on paths and window-space surfaces inside translated and uniformly scaled elements.
 - gpui: Preserve rounded parent clips through nested transforms and smooth rotated corners in local coordinates.
 - gpui: Preserve rounded overflow clips between nested translations and positive uniform scales when painting and hit testing.
 - gpui_platform_linux: Preserve rapid X11 key releases and suppress only adjacent legacy repeat pairs.
