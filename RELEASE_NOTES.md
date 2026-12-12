@@ -85,6 +85,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Fixed
 
+- gpui_platform_web: Link the focused browser input to the accessibility tree containing its active descendant.
 - gpui_platform_web: Refresh IME text and selection when focus moves between fields with identical input settings.
 - gpui: Preserve rounded parent clips through nested transforms and smooth rotated corners in local coordinates.
 
