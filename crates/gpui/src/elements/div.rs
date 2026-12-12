@@ -2484,34 +2484,43 @@ impl Interactivity {
                 }
 
                 window.with_text_style(style.text_style().cloned(), |window| {
-                    window.with_content_mask(
-                        style.overflow_mask(bounds, window.rem_size()),
+                    window.with_element_transformation(
+                        style.transformation_matrix(bounds),
                         |window| {
-                            let hitbox = if self.should_insert_hitbox(&style, window, cx) {
-                                Some(window.insert_hitbox(bounds, self.hitbox_behavior))
-                            } else {
-                                None
-                            };
+                            window.with_content_mask(
+                                style.overflow_mask(bounds, window.rem_size()),
+                                |window| {
+                                    let hitbox = if self.should_insert_hitbox(&style, window, cx) {
+                                        Some(window.insert_hitbox(bounds, self.hitbox_behavior))
+                                    } else {
+                                        None
+                                    };
 
-                            // Window prepaint checks whether the active tooltip is still hovered
-                            // after this, so it needs the bounds from this frame rather than the
-                            // ones from when the tooltip was scheduled.
-                            if self.tooltip_builder.is_some()
-                                && let Some(hitbox) = hitbox.as_ref()
-                                && let Some(element_state) = element_state.as_mut()
-                            {
-                                element_state
-                                    .tooltip_source_bounds
-                                    .get_or_insert_with(Default::default)
-                                    .set(hitbox.bounds.intersect(&hitbox.content_mask.bounds));
-                            }
+                                    // Window prepaint checks whether the active tooltip is still hovered
+                                    // after this, so it needs the hitbox from this frame rather than the
+                                    // one from when the tooltip was scheduled.
+                                    if self.tooltip_builder.is_some()
+                                        && let Some(hitbox) = hitbox.as_ref()
+                                        && let Some(element_state) = element_state.as_mut()
+                                    {
+                                        match element_state.tooltip_source_hitbox.as_ref() {
+                                            Some(slot) => *slot.borrow_mut() = hitbox.clone(),
+                                            None => {
+                                                element_state.tooltip_source_hitbox =
+                                                    Some(Rc::new(RefCell::new(hitbox.clone())));
+                                            }
+                                        }
+                                    }
 
-                            let scroll_offset =
-                                self.clamp_scroll_position(bounds, &style, window, cx);
-                            let result = window.with_element_opacity(style.opacity, |window| {
-                                f(&style, scroll_offset, hitbox, window, cx)
-                            });
-                            (result, element_state)
+                                    let scroll_offset =
+                                        self.clamp_scroll_position(bounds, &style, window, cx);
+                                    let result = window
+                                        .with_element_opacity(style.element_opacity(), |window| {
+                                            f(&style, scroll_offset, hitbox, window, cx)
+                                        });
+                                    (result, element_state)
+                                },
+                            )
                         },
                     )
                 })
@@ -2665,7 +2674,7 @@ impl Interactivity {
                     tab_group = self.tab_index;
                 }
 
-                window.with_element_opacity(style.opacity, |window| {
+                window.with_element_opacity(style.element_opacity(), |window| {
                     style.paint(bounds, window, cx, |window: &mut Window, cx: &mut App| {
                         window.with_text_style(style.text_style().cloned(), |window| {
                             window.with_content_mask(
@@ -3335,16 +3344,17 @@ impl Interactivity {
                 let build_tooltip = Rc::new(move |window: &mut Window, cx: &mut App| {
                     Some(((tooltip_builder.build)(window, cx), tooltip_is_hoverable))
                 });
-                // Use bounds instead of testing hitbox since this is called during prepaint. They
-                // are updated every prepaint, so the check follows the element when it moves.
+                // Test the hitbox directly instead of the hit test, since this is called during
+                // prepaint. It is updated every prepaint, so the check follows the element when it
+                // moves or is clipped.
                 let check_is_hovered_during_prepaint = Rc::new({
                     let pending_mouse_down = pending_mouse_down.clone();
-                    let source_bounds = element_state.tooltip_source_bounds.clone();
+                    let source_hitbox = element_state.tooltip_source_hitbox.clone();
                     move |window: &Window| {
                         !window.last_input_was_keyboard()
                             && pending_mouse_down.borrow().is_none()
-                            && source_bounds.as_ref().is_some_and(|bounds| {
-                                bounds.get().contains(&window.mouse_position())
+                            && source_hitbox.as_ref().is_some_and(|hitbox| {
+                                hitbox.borrow().is_hit_at(window.mouse_position())
                             })
                     }
                 });
@@ -3768,9 +3778,9 @@ pub struct InteractiveElementState {
     pub(crate) scroll_offset: Option<Rc<RefCell<Point<Pixels>>>>,
     ongoing_scroll: Option<Rc<RefCell<OngoingScroll>>>,
     pub(crate) active_tooltip: Option<Rc<RefCell<Option<ActiveTooltip>>>>,
-    /// The bounds of the element's hitbox in the latest prepaint, used to check whether a pending
-    /// or visible tooltip is still hovered after the element has moved.
-    tooltip_source_bounds: Option<Rc<Cell<Bounds<Pixels>>>>,
+    /// The element's hitbox in the latest prepaint, used to check whether a pending or visible
+    /// tooltip is still hovered after the element has moved, transformed, or been clipped.
+    tooltip_source_hitbox: Option<Rc<RefCell<Hitbox>>>,
     long_press_tooltip_active: Option<Rc<Cell<bool>>>,
 }
 

@@ -1,8 +1,8 @@
 use crate::{
     AnyElement, AnyEntity, AnyWeakEntity, App, AvailableSpace, Bounds, ContentMask, Context,
-    Element, ElementId, Entity, EntityId, GlobalElementId, InspectorElementId, IntoElement,
-    LayoutId, PaintIndex, Pixels, PrepaintStateIndex, Render, RenderOnce, Size, Style,
-    StyleRefinement, TextStyle, WeakEntity,
+    Element, ElementId, ElementTransformation, Entity, EntityId, GlobalElementId,
+    InspectorElementId, IntoElement, LayoutId, PaintIndex, Pixels, PrepaintStateIndex, Render,
+    RenderOnce, Size, Style, StyleRefinement, TextStyle, WeakEntity,
 };
 use crate::{Empty, Window};
 use anyhow::Result;
@@ -327,6 +327,7 @@ struct ViewElementCacheKey {
     text_style: TextStyle,
     rem_size: Pixels,
     opacity: f32,
+    transformation: Option<ElementTransformation>,
 }
 
 impl ViewElementCacheKey {
@@ -339,12 +340,14 @@ impl ViewElementCacheKey {
             text_style,
             rem_size,
             opacity,
+            transformation,
         } = self;
         *bounds == other.bounds
             && *content_mask == other.content_mask
             && *text_style == other.text_style
             && *rem_size == other.rem_size
             && opacity.to_bits() == other.opacity.to_bits()
+            && *transformation == other.transformation
     }
 }
 
@@ -561,6 +564,7 @@ fn prepaint_view(
                     text_style: window.text_style(),
                     rem_size: window.rem_size(),
                     opacity: window.element_opacity(),
+                    transformation: window.element_transformation,
                 };
 
                 if let Some(mut element_state) = element_state
@@ -636,12 +640,13 @@ fn paint_view(
 
                     let paint_start = window.paint_index();
                     let opacity = window.element_opacity();
+                    let transformation = window.element_transformation;
 
-                    // Prepaint can only predict the opacity paint applies: an ancestor's
-                    // hover or drag-over style depends on this frame's hit test, which
-                    // isn't known until prepaint finishes. The key records what was
-                    // actually painted, and output replayed under a different opacity is
-                    // redrawn on the next frame.
+                    // Prepaint can only predict the opacity and transformation paint
+                    // applies: an ancestor's hover or drag-over style depends on this
+                    // frame's hit test, which isn't known until prepaint finishes. The key
+                    // records what was actually painted, and output replayed under a
+                    // different opacity or transformation is redrawn on the next frame.
                     if let Some(element) = element {
                         let refreshing = mem::replace(&mut window.refreshing, true);
                         let ((), accessed_entities) =
@@ -649,9 +654,12 @@ fn paint_view(
                         element_state.accessed_entities.extend(accessed_entities);
                         window.refreshing = refreshing;
                         element_state.cache_key.opacity = opacity;
+                        element_state.cache_key.transformation = transformation;
                     } else {
                         window.reuse_paint(element_state.paint_range.clone());
-                        if element_state.cache_key.opacity.to_bits() != opacity.to_bits() {
+                        if element_state.cache_key.opacity.to_bits() != opacity.to_bits()
+                            || element_state.cache_key.transformation != transformation
+                        {
                             window.request_animation_frame();
                         }
                     }

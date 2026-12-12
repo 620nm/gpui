@@ -865,9 +865,40 @@ pub struct Hitbox {
     pub content_mask: ContentMask<Pixels>,
     /// Flags that specify hitbox behavior.
     pub behavior: HitboxBehavior,
+    /// How the element that inserted the hitbox, or one of its ancestors, is transformed
+    /// on screen. The hitbox's bounds and content mask are in the coordinates the element
+    /// was laid out in, before this transformation.
+    pub transformation: Option<ElementTransformation>,
 }
 
 impl Hitbox {
+    /// Whether `position`, in window coordinates, is within the hitbox's bounds once they
+    /// are transformed. Like [`Bounds::contains`], this ignores the content mask and the
+    /// hitboxes in front of this one.
+    pub fn contains(&self, position: &Point<Pixels>) -> bool {
+        match &self.transformation {
+            Some(transformation) => transformation
+                .window_to_local(*position)
+                .is_some_and(|position| self.bounds.contains(&position)),
+            None => self.bounds.contains(position),
+        }
+    }
+
+    /// Whether `position`, in window coordinates, is within the hitbox's bounds and content
+    /// mask once they are transformed.
+    pub(crate) fn is_hit_at(&self, position: Point<Pixels>) -> bool {
+        let position = match &self.transformation {
+            Some(transformation) => match transformation.window_to_local(position) {
+                Some(position) => position,
+                None => return false,
+            },
+            None => position,
+        };
+        self.bounds
+            .intersect(&self.content_mask.bounds)
+            .contains(&position)
+    }
+
     /// Checks if the hitbox is currently hovered. Returns `false` during keyboard input modality
     /// so that keyboard navigation suppresses hover highlights. Except when handling
     /// `ScrollEvent`, this is typically what you want when determining whether to handle mouse
@@ -908,6 +939,47 @@ impl Hitbox {
     pub fn should_handle_scroll(&self, window: &Window) -> bool {
         self.id.should_handle_scroll(window)
     }
+}
+
+/// How the elements being drawn are transformed on screen, by their own
+/// [`crate::Style::transformation`] or one of their ancestors'.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct ElementTransformation {
+    /// Maps the coordinates the elements were laid out in to window coordinates.
+    local_to_window: TransformationMatrix,
+    /// The inverse of `local_to_window`, or `None` when the transformation collapses
+    /// the elements, such as with a scale of zero.
+    window_to_local: Option<TransformationMatrix>,
+    /// The part of the window that the content masks outside the transformation leave
+    /// visible.
+    window_clip: Bounds<Pixels>,
+}
+
+impl ElementTransformation {
+    /// Where `position`, in window coordinates, lies in the coordinates the elements were
+    /// laid out in, or `None` when the content masks outside the transformation hide it.
+    pub fn window_to_local(&self, position: Point<Pixels>) -> Option<Point<Pixels>> {
+        if !self.window_clip.contains(&position) {
+            return None;
+        }
+        Some(self.window_to_local?.apply(position))
+    }
+
+    /// Where `position`, in the coordinates the elements were laid out in, lies in the
+    /// window.
+    pub fn local_to_window(&self, position: Point<Pixels>) -> Point<Pixels> {
+        self.local_to_window.apply(position)
+    }
+}
+
+/// The smallest bounds containing `bounds` once `transformation` is applied to it.
+fn transform_bounds(
+    transformation: &TransformationMatrix,
+    bounds: Bounds<Pixels>,
+) -> Bounds<Pixels> {
+    transformation
+        .transform_bounds(bounds.map(|value| ScaledPixels(value.0)))
+        .map(|value| px(value.0))
 }
 
 /// How the hitbox affects mouse behavior.
@@ -1049,6 +1121,8 @@ pub(crate) struct DeferredDraw {
     element_id_stack: ElementIdStack,
     text_style_stack: Vec<TextStyleRefinement>,
     content_mask: Option<ContentMask<Pixels>>,
+    /// Maps the deferred element's coordinates to window coordinates.
+    transformation: Option<TransformationMatrix>,
     rem_size: Pixels,
     element: Option<AnyElement>,
     absolute_offset: Point<Pixels>,
@@ -1195,8 +1269,7 @@ impl Frame {
         let mut set_hover_hitbox_count = false;
         let mut hit_test = HitTest::default();
         for hitbox in self.hitboxes.iter().rev() {
-            let bounds = hitbox.bounds.intersect(&hitbox.content_mask.bounds);
-            if bounds.contains(&position) {
+            if hitbox.is_hit_at(position) {
                 hit_test.ids.push(hitbox.id);
                 if !set_hover_hitbox_count
                     && hitbox.behavior == HitboxBehavior::BlockMouseExceptScroll
@@ -1455,6 +1528,7 @@ enum InputModality {
 
 /// What painting a glyph needs from the window.
 pub(crate) struct GlyphPaintState {
+    transformation: TransformationMatrix,
     content_mask: ContentMask<ScaledPixels>,
     resolved_font: Option<(FontId, Pixels)>,
     subpixel_rendering: bool,
@@ -1568,6 +1642,7 @@ pub struct Window {
     pub(crate) rendered_entity_stack: Vec<EntityId>,
     pub(crate) element_offset_stack: Vec<Point<Pixels>>,
     pub(crate) element_opacity: f32,
+    pub(crate) element_transformation: Option<ElementTransformation>,
     pub(crate) content_mask_stack: Vec<ContentMask<Pixels>>,
     pub(crate) requested_autoscroll: Option<Bounds<Pixels>>,
     /// The [`TextInputConfiguration`] most recently forwarded to the platform
@@ -2778,6 +2853,7 @@ impl Window {
             element_offset_stack: Vec::new(),
             content_mask_stack: Vec::new(),
             element_opacity: 1.0,
+            element_transformation: None,
             requested_autoscroll: None,
             last_text_input_configuration: None,
             focused_text_input: None,
@@ -3984,7 +4060,8 @@ impl Window {
         }
     }
 
-    /// Paints an underline excluding absolute device-space horizontal spans.
+    /// Paints an underline excluding absolute device-space horizontal spans. Within a
+    /// transformed element, the exclusions are ignored.
     pub fn paint_underline_with_exclusions(
         &mut self,
         origin: Point<Pixels>,
@@ -3994,7 +4071,8 @@ impl Window {
     ) {
         self.invalidator.debug_assert_paint();
         let underline = self.underline(origin, width, style);
-        if exclusions.is_empty() {
+        // Exclusions are applied with content masks, which are in window coordinates.
+        if exclusions.is_empty() || underline.transformation != TransformationMatrix::unit() {
             self.next_frame.scene.insert_primitive(underline);
             return;
         }
@@ -4053,6 +4131,7 @@ impl Window {
                 .opacity(self.element_opacity()),
             thickness: self.snap_stroke(style.thickness),
             wavy: style.wavy.into(),
+            transformation: self.scaled_element_transformation(),
         }
     }
 
@@ -4107,7 +4186,7 @@ impl Window {
     #[inline]
     fn snapped_content_mask(&self) -> ContentMask<ScaledPixels> {
         ContentMask {
-            bounds: self.cover_bounds(self.content_mask().bounds),
+            bounds: self.cover_bounds(self.window_content_mask().bounds),
         }
     }
 
@@ -4744,14 +4823,17 @@ impl Window {
 
                 let prepaint_start = self.prepaint_index();
                 if let Some(mut element) = element {
-                    let content_mask =
-                        self.next_frame.deferred_draws[deferred_draw_ix].content_mask;
+                    let deferred_draw = &self.next_frame.deferred_draws[deferred_draw_ix];
+                    let content_mask = deferred_draw.content_mask;
+                    let transformation = deferred_draw.transformation;
                     let ((), accessed_entities) = cx.detect_accessed_entities(|cx| {
                         self.with_rendered_view(current_view, |window| {
                             window.with_rem_size(Some(rem_size), |window| {
                                 window.with_absolute_element_offset(absolute_offset, |window| {
-                                    window.with_content_mask(content_mask, |window| {
-                                        element.prepaint(window, cx);
+                                    window.with_element_transformation(transformation, |window| {
+                                        window.with_content_mask(content_mask, |window| {
+                                            element.prepaint(window, cx);
+                                        });
                                     });
                                 });
                             });
@@ -4804,10 +4886,12 @@ impl Window {
             if let Some(element) = deferred_draw.element.as_mut() {
                 let ((), accessed_entities) = cx.detect_accessed_entities(|cx| {
                     self.with_rendered_view(deferred_draw.current_view, |window| {
-                        window.with_content_mask(content_mask, |window| {
-                            window.with_rem_size(Some(deferred_draw.rem_size), |window| {
-                                element.paint(window, cx);
-                            });
+                        window.with_element_transformation(deferred_draw.transformation, |window| {
+                            window.with_content_mask(content_mask, |window| {
+                                window.with_rem_size(Some(deferred_draw.rem_size), |window| {
+                                    element.paint(window, cx);
+                                });
+                            })
                         })
                     })
                 });
@@ -4881,6 +4965,7 @@ impl Window {
                     element_id_stack: deferred_draw.element_id_stack.clone(),
                     text_style_stack: deferred_draw.text_style_stack.clone(),
                     content_mask: deferred_draw.content_mask,
+                    transformation: deferred_draw.transformation,
                     rem_size: deferred_draw.rem_size,
                     priority: deferred_draw.priority,
                     element: None,
@@ -5080,6 +5165,50 @@ impl Window {
         result
     }
 
+    /// Draws the elements in `f` with `transformation` applied to them after layout, on top
+    /// of the current element transformation. The transformation maps the coordinates the
+    /// elements are laid out in to those of their parent, in logical pixels.
+    ///
+    /// Within `f`, the content mask is in the transformed coordinates. Content masks
+    /// that applied outside the transformation are approximated by the bounds of the
+    /// region they leave visible there, so use the content mask to skip drawing what isn't
+    /// visible, not to clip.
+    pub(crate) fn with_element_transformation<R>(
+        &mut self,
+        transformation: Option<TransformationMatrix>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        self.invalidator.debug_assert_paint_or_prepaint();
+
+        let Some(transformation) =
+            transformation.filter(|transformation| *transformation != TransformationMatrix::unit())
+        else {
+            return f(self);
+        };
+
+        let window_clip = self.window_content_mask().bounds;
+        let local_to_window = match &self.element_transformation {
+            Some(parent) => parent.local_to_window.compose(transformation),
+            None => transformation,
+        };
+        let window_to_local = local_to_window.inverse();
+        let local_mask = window_to_local
+            .map(|window_to_local| transform_bounds(&window_to_local, window_clip))
+            .unwrap_or_default();
+
+        let previous_transformation = self.element_transformation.replace(ElementTransformation {
+            local_to_window,
+            window_to_local,
+            window_clip,
+        });
+        self.content_mask_stack
+            .push(ContentMask { bounds: local_mask });
+        let result = f(self);
+        self.content_mask_stack.pop();
+        self.element_transformation = previous_transformation;
+        result
+    }
+
     /// Perform prepaint on child elements in a "retryable" manner, so that any side effects
     /// of prepaints can be discarded before prepainting again. This is used to support autoscroll
     /// where we need to prepaint children to detect the autoscroll bounds, then adjust the
@@ -5172,6 +5301,34 @@ impl Window {
                     size: self.viewport_size,
                 },
             })
+    }
+
+    /// The current content mask in window coordinates, the bounds of what it leaves visible
+    /// once the current element transformation is applied.
+    fn window_content_mask(&self) -> ContentMask<Pixels> {
+        let content_mask = self.content_mask();
+        match &self.element_transformation {
+            Some(transformation) => ContentMask {
+                bounds: transformation.window_clip.intersect(&transform_bounds(
+                    &transformation.local_to_window,
+                    content_mask.bounds,
+                )),
+            },
+            None => content_mask,
+        }
+    }
+
+    /// The current element transformation in device pixels, as primitives are drawn with it.
+    fn scaled_element_transformation(&self) -> TransformationMatrix {
+        let Some(transformation) = &self.element_transformation else {
+            return TransformationMatrix::unit();
+        };
+        let scale_factor = self.scale_factor();
+        let [translate_x, translate_y] = transformation.local_to_window.translation;
+        TransformationMatrix {
+            translation: [translate_x * scale_factor, translate_y * scale_factor],
+            ..transformation.local_to_window
+        }
     }
 
     /// Provide elements in the called function with a new namespace in which their identifiers must be unique.
@@ -5369,6 +5526,9 @@ impl Window {
             element_id_stack: self.element_id_stack.clone(),
             text_style_stack: self.text_style_stack.clone(),
             content_mask,
+            transformation: self
+                .element_transformation
+                .map(|transformation| transformation.local_to_window),
             rem_size: self.rem_size(),
             priority,
             element: Some(element),
@@ -5412,6 +5572,7 @@ impl Window {
         let scale_factor = self.scale_factor();
         let content_mask = self.snapped_content_mask();
         let opacity = self.element_opacity();
+        let transformation = self.scaled_element_transformation();
         for shadow in shadows {
             if shadow.inset {
                 continue;
@@ -5434,6 +5595,7 @@ impl Window {
                 shape_corner_radii: corner_radii.scale(scale_factor),
                 inset: false.into(),
                 pad: 0,
+                transformation,
             });
         }
     }
@@ -5454,6 +5616,7 @@ impl Window {
         let opacity = self.element_opacity();
         let element_bounds = self.cover_bounds(bounds);
         let element_corner_radii = corner_radii.scale(scale_factor);
+        let transformation = self.scaled_element_transformation();
         for shadow in shadows {
             if !shadow.inset {
                 continue;
@@ -5479,6 +5642,7 @@ impl Window {
                 shape_corner_radii: hole_corner_radii.scale(scale_factor),
                 inset: true.into(),
                 pad: 0,
+                transformation,
             });
         }
     }
@@ -5549,6 +5713,8 @@ impl Window {
             corner_radii: quad.corner_radii.scale(self.scale_factor()),
             border_widths: snapped_border_widths,
             border_style: quad.border_style,
+            transformation: self.scaled_element_transformation(),
+            pad: [0; 2],
         };
         self.insert_quad(quad);
     }
@@ -5563,7 +5729,10 @@ impl Window {
 
         let is_rectangle =
             quad.border_widths == Edges::default() && quad.corner_radii == Corners::default();
-        if has_background && is_rectangle {
+        // Content masks are in window coordinates, so a transformed quad can't be split
+        // with them.
+        let is_transformed = quad.transformation != TransformationMatrix::unit();
+        if (has_background && is_rectangle) || is_transformed {
             self.next_frame.scene.insert_primitive(quad);
             return;
         }
@@ -5650,9 +5819,13 @@ impl Window {
         self.invalidator.debug_assert_paint();
 
         let scale_factor = self.scale_factor();
-        let content_mask = self.content_mask();
+        let content_mask = self.window_content_mask();
         let opacity = self.element_opacity();
         let color: Background = color.into();
+        let path = match &self.element_transformation {
+            Some(transformation) => path.transformed(&transformation.local_to_window),
+            None => path,
+        };
         self.next_frame.scene.insert_primitive(PaintedPath::new(
             path,
             scale_factor,
@@ -5702,6 +5875,7 @@ impl Window {
             thickness: self.snap_stroke(style.thickness),
             color: style.color.unwrap_or_default().opacity(opacity),
             wavy: false.into(),
+            transformation: self.scaled_element_transformation(),
         });
     }
 
@@ -5731,6 +5905,7 @@ impl Window {
     /// it once rather than for every glyph.
     pub(crate) fn glyph_paint_state(&self) -> GlyphPaintState {
         GlyphPaintState {
+            transformation: self.scaled_element_transformation(),
             content_mask: self.snapped_content_mask(),
             resolved_font: None,
             subpixel_rendering: false,
@@ -5751,7 +5926,9 @@ impl Window {
     ) -> Result<()> {
         if state.resolved_font != Some((font_id, font_size)) {
             state.resolved_font = Some((font_id, font_size));
+            // Subpixel antialiasing relies on the glyph lining up with the display's subpixels.
             state.subpixel_rendering = self.can_use_subpixel_rendering
+                && state.transformation == TransformationMatrix::unit()
                 && match self.text_rendering_mode.get() {
                     TextRenderingMode::PlatformDefault => self
                         .text_system()
@@ -5806,7 +5983,7 @@ impl Window {
                     content_mask: state.content_mask,
                     color: state.color,
                     tile,
-                    transformation: TransformationMatrix::unit(),
+                    transformation: state.transformation,
                 });
             } else {
                 self.next_frame.scene.insert_primitive(MonochromeSprite {
@@ -5816,7 +5993,7 @@ impl Window {
                     content_mask: state.content_mask,
                     color: state.color,
                     tile,
-                    transformation: TransformationMatrix::unit(),
+                    transformation: state.transformation,
                 });
             }
         }
@@ -5882,6 +6059,7 @@ impl Window {
                 bounds,
                 corner_radii: Default::default(),
                 content_mask: state.content_mask,
+                transformation: state.transformation,
                 tile,
                 opacity: self.element_opacity,
             });
@@ -5956,6 +6134,7 @@ impl Window {
             .map_origin(|value| ScaledPixels(round_half_toward_zero(value.0)))
             .map_size(|size| size.ceil());
 
+        let element_transformation = self.scaled_element_transformation();
         let sprite = MonochromeSprite {
             order: 0,
             animation: SpriteAnimationId::NONE,
@@ -5963,13 +6142,13 @@ impl Window {
             content_mask,
             color: color.opacity(element_opacity),
             tile,
-            transformation,
+            transformation: element_transformation.compose(transformation),
         };
         match animation {
             Some(animation) => self
                 .next_frame
                 .scene
-                .insert_animated_sprite(sprite, animation),
+                .insert_animated_sprite(sprite, animation.within(element_transformation)),
             None => self.next_frame.scene.insert_primitive(sprite),
         }
 
@@ -6094,6 +6273,7 @@ impl Window {
             corner_radii,
             tile: sub_tile,
             opacity,
+            transformation: self.scaled_element_transformation(),
         });
         Ok(())
     }
@@ -6362,6 +6542,7 @@ impl Window {
             bounds,
             content_mask,
             behavior,
+            transformation: self.element_transformation,
         };
         self.next_frame.hitboxes.push(hitbox.clone());
         hitbox
@@ -9012,17 +9193,18 @@ mod tests {
 
     use crate::executor::TaskExt as _;
     use crate::{
-        AnyWindowHandle, AppContext as _, AtlasKey, BackGestureEvent, BackGesturePhase, Bounds,
-        ContentMask, Context, Corners, CursorStyle, DevicePixels, DispatchPhase, DragMoveEvent,
-        Empty, Entity, ExternalDragPayload, ExternalPaths, FileDragPaths, FileDropEvent,
-        FocusHandle, FontId, GlyphId, InputEvent as _, InteractiveElement as _, IntoElement,
-        KeyDownEvent, Keystroke, LongPressEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-        MouseUpEvent, ParentElement, Pixels, PlatformAtlas as _, PlatformInput, Point, Render,
-        RenderGlyphParams, RenderImage, RenderSvgParams, RequestFrameOptions, ScaledPixels,
-        SharedString, StatefulInteractiveElement as _, Styled, TestAppContext, ThermalState,
-        TouchDragEvent, TouchEvent, TouchId, TouchPhase, Underline, UnderlineStyle, Window,
-        WindowAppearance, WindowBounds, WindowOptions, canvas, div, hsla, point,
-        prelude::FluentBuilder as _, px, size,
+        AnyWindowHandle, App, AppContext as _, AtlasKey, BackGestureEvent, BackGesturePhase,
+        Bounds, ContentMask, Context, Corners, CursorStyle, DevicePixels, DispatchPhase,
+        DragMoveEvent, Empty, Entity, ExternalDragPayload, ExternalPaths, FileDragPaths,
+        FileDropEvent, FocusHandle, FontId, GlyphId, Hitbox, InputEvent as _,
+        InteractiveElement as _, IntoElement, KeyDownEvent, Keystroke, LongPressEvent, MouseButton,
+        MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, PlatformAtlas as _,
+        PlatformInput, Point, Render, RenderGlyphParams, RenderImage, RenderSvgParams,
+        RequestFrameOptions, ScaledPixels, SharedString, StatefulInteractiveElement as _, Styled,
+        TestAppContext, ThermalState, TouchDragEvent, TouchEvent, TouchId, TouchPhase,
+        Transformation, TransformationMatrix, Underline, UnderlineStyle, Window, WindowAppearance,
+        WindowBounds, WindowOptions, canvas, div, hsla, point, prelude::FluentBuilder as _, px,
+        radians, size,
     };
 
     #[gpui::test]
@@ -11856,6 +12038,337 @@ mod tests {
                 );
             })
             .unwrap();
+    }
+
+    /// Draws `element` as the root of a 200 by 200 window and runs `check` on the frame.
+    fn draw_transformed(
+        cx: &mut TestAppContext,
+        element: impl Fn() -> crate::AnyElement + 'static,
+        check: impl FnOnce(&mut Window, &mut App),
+    ) {
+        struct Root(Box<dyn Fn() -> crate::AnyElement>);
+
+        impl Render for Root {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size(px(200.)).child((self.0)())
+            }
+        }
+
+        let window = cx.add_window(move |_, _| Root(Box::new(element)));
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            check(window, cx);
+        })
+        .expect("draw window");
+    }
+
+    fn transformed_hitbox(window: &Window) -> Hitbox {
+        window
+            .rendered_frame
+            .hitboxes
+            .iter()
+            .find(|hitbox| hitbox.transformation.is_some())
+            .cloned()
+            .expect("a transformed hitbox")
+    }
+
+    fn assert_bounds_near(actual: Bounds<ScaledPixels>, expected: Bounds<ScaledPixels>) {
+        let corners = |bounds: Bounds<ScaledPixels>| {
+            [bounds.origin, bounds.bottom_right()].map(|corner| [corner.x.0, corner.y.0])
+        };
+        assert!(
+            corners(actual)
+                .as_flattened()
+                .iter()
+                .zip(corners(expected).as_flattened())
+                .all(|(actual, expected)| (actual - expected).abs() < 1e-3),
+            "{actual:?} is not {expected:?}"
+        );
+    }
+
+    fn scaled_bounds(
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        window: &Window,
+    ) -> Bounds<ScaledPixels> {
+        Bounds::new(point(px(x), px(y)), size(px(width), px(height))).scale(window.scale_factor())
+    }
+
+    #[gpui::test]
+    fn transformed_element_is_painted_and_hit_where_it_is_drawn(cx: &mut TestAppContext) {
+        // A 40 by 20 box at (50, 50), turned a quarter around its center (70, 60), covers
+        // (60, 40) to (80, 80) instead.
+        draw_transformed(
+            cx,
+            || {
+                div()
+                    .id("rotated")
+                    .absolute()
+                    .left(px(50.))
+                    .top(px(50.))
+                    .w(px(40.))
+                    .h(px(20.))
+                    .bg(crate::red())
+                    .on_click(|_, _, _| {})
+                    .transform(Transformation::rotate(radians(std::f32::consts::FRAC_PI_2)))
+                    .into_any_element()
+            },
+            |window, _| {
+                let quad = window.rendered_frame.scene.quads[0];
+                assert_bounds_near(quad.bounds, scaled_bounds(50., 50., 40., 20., window));
+                assert_bounds_near(
+                    quad.transformation.transform_bounds(quad.bounds),
+                    scaled_bounds(60., 40., 20., 40., window),
+                );
+
+                let hitbox = transformed_hitbox(window);
+                assert_eq!(
+                    hitbox.bounds,
+                    Bounds::new(point(px(50.), px(50.)), size(px(40.), px(20.)))
+                );
+                assert!(hitbox.is_hovered_at(point(px(70.), px(45.)), window));
+                assert!(hitbox.is_hovered_at(point(px(75.), px(78.)), window));
+                assert!(!hitbox.is_hovered_at(point(px(55.), px(60.)), window));
+                assert!(!hitbox.is_hovered_at(point(px(85.), px(60.)), window));
+                assert!(hitbox.contains(&point(px(70.), px(45.))));
+                assert!(!hitbox.contains(&point(px(55.), px(60.))));
+            },
+        );
+    }
+
+    #[gpui::test]
+    fn transformed_element_is_clipped_by_its_ancestors_on_screen(cx: &mut TestAppContext) {
+        // Turned a quarter, the box covers (90, 30) to (110, 70), past the right edge of
+        // its parent's clip at 100.
+        draw_transformed(
+            cx,
+            || {
+                div()
+                    .relative()
+                    .size(px(100.))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .id("rotated")
+                            .absolute()
+                            .left(px(80.))
+                            .top(px(40.))
+                            .w(px(40.))
+                            .h(px(20.))
+                            .bg(crate::red())
+                            .on_click(|_, _, _| {})
+                            .transform(Transformation::rotate(radians(
+                                std::f32::consts::FRAC_PI_2,
+                            ))),
+                    )
+                    .into_any_element()
+            },
+            |window, _| {
+                let quad = window.rendered_frame.scene.quads[0];
+                assert_eq!(
+                    quad.content_mask.bounds,
+                    scaled_bounds(0., 0., 100., 100., window)
+                );
+
+                let hitbox = transformed_hitbox(window);
+                assert!(hitbox.is_hovered_at(point(px(95.), px(50.)), window));
+                assert!(!hitbox.is_hovered_at(point(px(105.), px(50.)), window));
+                // Within the parent's clip but outside the turned box.
+                assert!(!hitbox.is_hovered_at(point(px(85.), px(50.)), window));
+            },
+        );
+    }
+
+    #[gpui::test]
+    fn content_masks_within_a_transformation_are_in_its_coordinates(cx: &mut TestAppContext) {
+        // Doubled around its center (50, 50), the parent maps (x, y) to (2x - 50, 2y - 50),
+        // so its child's clip, (0, 0) to (50, 50), lands at (-50, -50) to (50, 50).
+        let content_masks = Rc::new(RefCell::new(Vec::new()));
+        draw_transformed(
+            cx,
+            {
+                let content_masks = content_masks.clone();
+                move || {
+                    let content_masks = content_masks.clone();
+                    div()
+                        .absolute()
+                        .size(px(100.))
+                        .transform(Transformation::scale(size(2., 2.)))
+                        .child(
+                            div()
+                                .size(px(50.))
+                                .overflow_hidden()
+                                .child(div().size(px(100.)).bg(crate::red()))
+                                .child(crate::canvas(
+                                    |_, _, _| {},
+                                    move |_, _, window, _| {
+                                        content_masks.borrow_mut().push(window.content_mask());
+                                    },
+                                )),
+                        )
+                        .into_any_element()
+                }
+            },
+            |window, _| {
+                let quad = window.rendered_frame.scene.quads[0];
+                assert_eq!(
+                    quad.content_mask.bounds,
+                    scaled_bounds(0., 0., 50., 50., window)
+                );
+                assert_bounds_near(
+                    quad.transformation.transform_bounds(quad.bounds),
+                    scaled_bounds(-50., -50., 200., 200., window),
+                );
+            },
+        );
+        // Elements see the clip in the coordinates they are laid out in: the window, from
+        // (0, 0) to (200, 200), covers (25, 25) to (125, 125) of the parent, and the
+        // child's own clip ends at (50, 50).
+        assert_eq!(
+            content_masks.borrow().last().map(|mask| mask.bounds),
+            Some(Bounds::from_corners(
+                point(px(25.), px(25.)),
+                point(px(50.), px(50.))
+            ))
+        );
+    }
+
+    #[gpui::test]
+    fn transformations_compose_with_their_ancestors_and_deferred_draws(cx: &mut TestAppContext) {
+        draw_transformed(
+            cx,
+            || {
+                div()
+                    .absolute()
+                    .size(px(100.))
+                    .transform(Transformation::translate(point(px(30.), px(0.))))
+                    .child(
+                        div()
+                            .size(px(100.))
+                            .transform(Transformation::scale(size(0.5, 0.5)))
+                            .child(crate::deferred(div().size(px(100.)).bg(crate::red()))),
+                    )
+                    .into_any_element()
+            },
+            |window, _| {
+                let quad = window.rendered_frame.scene.quads[0];
+                // Halved around (50, 50), then moved right by 30.
+                assert_bounds_near(
+                    quad.transformation.transform_bounds(quad.bounds),
+                    scaled_bounds(55., 25., 50., 50., window),
+                );
+            },
+        );
+    }
+
+    #[gpui::test]
+    fn transformation_alpha_multiplies_opacity(cx: &mut TestAppContext) {
+        draw_transformed(
+            cx,
+            || {
+                div()
+                    .size(px(100.))
+                    .bg(crate::red())
+                    .opacity(0.5)
+                    .transform(Transformation::alpha(0.5))
+                    .into_any_element()
+            },
+            |window, _| {
+                let quad = window.rendered_frame.scene.quads[0];
+                assert_eq!(quad.background.solid.a, 0.25);
+                // Only alpha is set, so nothing moves.
+                assert_eq!(quad.transformation, TransformationMatrix::unit());
+            },
+        );
+    }
+
+    #[gpui::test]
+    fn collapsed_transformation_hides_its_element(cx: &mut TestAppContext) {
+        draw_transformed(
+            cx,
+            || {
+                div()
+                    .id("collapsed")
+                    .size(px(100.))
+                    .bg(crate::red())
+                    .on_click(|_, _, _| {})
+                    .transform(Transformation::scale(size(0., 1.)))
+                    .into_any_element()
+            },
+            |window, _| {
+                assert!(window.rendered_frame.scene.quads.is_empty());
+                let hitbox = transformed_hitbox(window);
+                assert!(!hitbox.is_hovered_at(point(px(50.), px(50.)), window));
+            },
+        );
+    }
+
+    #[gpui::test]
+    fn cached_view_follows_inherited_transformation(cx: &mut TestAppContext) {
+        struct Child {
+            renders: usize,
+        }
+
+        impl Render for Child {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders += 1;
+                div().size_full().bg(crate::red())
+            }
+        }
+
+        struct Root {
+            offset: Pixels,
+            child: crate::Entity<Child>,
+        }
+
+        impl Render for Root {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size(px(200.))
+                    .transform(Transformation::translate(point(self.offset, px(0.))))
+                    .child(
+                        self.child
+                            .clone()
+                            .cached(crate::StyleRefinement::default().size(px(100.))),
+                    )
+            }
+        }
+
+        let child = cx.new(|_| Child { renders: 0 });
+        let window = cx.add_window({
+            let child = child.clone();
+            |_, _| Root {
+                offset: px(10.),
+                child,
+            }
+        });
+        let draw = |cx: &mut TestAppContext| {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.draw(cx).clear(cx);
+                let quad = window.rendered_frame.scene.quads[0];
+                (
+                    quad.transformation.translation[0] / window.scale_factor(),
+                    child.read(cx).renders,
+                )
+            })
+            .expect("draw window")
+        };
+        let set_offset = |offset: Pixels, cx: &mut TestAppContext| {
+            window
+                .update(cx, |root, _, cx| {
+                    root.offset = offset;
+                    cx.notify();
+                })
+                .expect("update root");
+        };
+
+        assert_eq!(draw(cx), (10., 1));
+        set_offset(px(10.), cx);
+        assert_eq!(draw(cx), (10., 1));
+        set_offset(px(30.), cx);
+        assert_eq!(draw(cx), (30., 2));
     }
 
     #[gpui::test]

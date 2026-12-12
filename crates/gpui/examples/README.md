@@ -106,6 +106,7 @@ clipboard.
 - `text` shows styled text rendering.
 - `text_layout` demonstrates text alignment, decoration, weights, and wrapping.
 - `text_wrapper` shows wrapping text content.
+- `transformation` rotates and scales elements, including where they take mouse input.
 
 ## Interaction
 
