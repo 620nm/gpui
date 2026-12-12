@@ -10353,15 +10353,16 @@ mod tests {
 
     #[gpui::test]
     fn test_bounds_changes_update_a11y_window_bounds(cx: &mut TestAppContext) {
-        let window = cx.add_window(|_, _| EmptyView);
-        let mut platform_window = cx.test_window(window.into());
-        assert_eq!(platform_window.a11y_window_bounds_updates(), 1);
+        let window = cx.add_window(|_, _| EmptyView).into();
+        let other_window = cx.add_window(|_, _| EmptyView).into();
+        assert_eq!(cx.a11y_window_bounds_updates(window), 1);
 
-        platform_window.simulate_resize(size(px(400.), px(300.)));
-        assert_eq!(platform_window.a11y_window_bounds_updates(), 2);
+        cx.simulate_window_resize(window, size(px(400.), px(300.)));
+        assert_eq!(cx.a11y_window_bounds_updates(window), 2);
 
-        platform_window.simulate_scale_factor_change(2.);
-        assert_eq!(platform_window.a11y_window_bounds_updates(), 3);
+        cx.simulate_window_scale_factor_change(window, 2.);
+        assert_eq!(cx.a11y_window_bounds_updates(window), 3);
+        assert_eq!(cx.a11y_window_bounds_updates(other_window), 1);
     }
 
     #[gpui::test]
