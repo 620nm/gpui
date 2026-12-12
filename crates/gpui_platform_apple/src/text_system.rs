@@ -127,7 +127,8 @@ struct AppleTextSystemState {
     system_source: SystemSource,
     // Vacant slots keep previously issued IDs from pointing at a different face.
     fonts: Vec<Option<FontKitFont>>,
-    postscript_names_by_font_id: FxHashMap<FontId, String>,
+    // Old IDs can outlive the lookup cache and still retain added cascade descriptors.
+    font_ids_by_added_family: FxHashMap<String, FxHashSet<FontId>>,
     font_selections: FxHashMap<Font, FontId>,
     font_ids_by_postscript_name: FxHashMap<String, FontId>,
     font_ids_by_font_key: FxHashMap<FontKey, SmallVec<[FontId; 4]>>,
@@ -150,10 +151,10 @@ impl AppleTextSystem {
             added_faces: Vec::new(),
             system_source: SystemSource::new(),
             fonts: Vec::new(),
+            font_ids_by_added_family: FxHashMap::default(),
             font_selections: FxHashMap::default(),
             font_ids_by_postscript_name: FxHashMap::default(),
             font_ids_by_font_key: FxHashMap::default(),
-            postscript_names_by_font_id: FxHashMap::default(),
             has_color_glyphs: Vec::new(),
             tab_paragraph_styles: FxHashMap::default(),
             sized_fonts: FxHashMap::default(),
@@ -349,19 +350,36 @@ fn font_smoothing_allowed_by_user() -> bool {
 impl AppleTextSystemState {
     fn add_fonts(&mut self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
         let mut handles = Vec::new();
+        let mut faces = Vec::new();
         for bytes in fonts {
-            for (handle, added_face) in fonts_in_data(bytes)? {
+            for (handle, face) in fonts_in_data(bytes)? {
                 handles.push(handle);
-                self.added_faces.push(added_face);
+                faces.push(face);
             }
         }
         self.memory_source.add_fonts(handles.into_iter())?;
+        let families = faces.iter().map(|face| face.family.as_str()).collect::<FxHashSet<_>>();
+        self.font_selections.clear();
+        self.font_ids_by_font_key.retain(|key, _| {
+            !families.contains(gpui::font_name_with_fallbacks(&key.font_family, ".AppleSystemUIFont"))
+                && !key.font_fallbacks.as_ref().is_some_and(|fallbacks| {
+                    fallbacks.fallback_list().iter().any(|name| families.contains(name.as_str()))
+                })
+        });
+        // A cascade can encounter an added face before it is selected as a primary.
+        self.font_ids_by_postscript_name.retain(|_, id| {
+            self.fonts.get(id.0).and_then(Option::as_ref)
+                .is_some_and(|font| !families.contains(font.family_name().as_str()))
+        });
+        for family in families {
+            self.font_ids_by_added_family.entry(family.to_owned()).or_default();
+        }
+        self.added_faces.extend(faces);
         Ok(())
     }
 
     fn remove_fonts(&mut self, families: &[SharedString]) -> Result<()> {
         let mut kept_handles = Vec::new();
-        let mut removed_postscript_names = FxHashSet::default();
         let mut removed_families = FxHashSet::default();
         for handle in self.memory_source.all_fonts()? {
             let font = FontKitFont::from_handle(&handle)?;
@@ -370,7 +388,6 @@ impl AppleTextSystemState {
                 .any(|family| family.as_ref() == font.family_name())
             {
                 removed_families.insert(font.family_name());
-                removed_postscript_names.extend(font.postscript_name());
             } else {
                 kept_handles.push(handle);
             }
@@ -382,22 +399,13 @@ impl AppleTextSystemState {
 
         self.added_faces
             .retain(|face| !removed_families.contains(&face.family));
-        let mut removed_font_ids = self
-            .postscript_names_by_font_id
+        let removed_font_ids = removed_families
             .iter()
-            .filter(|(_, postscript_name)| removed_postscript_names.contains(*postscript_name))
-            .map(|(font_id, _)| *font_id)
+            .filter_map(|family| self.font_ids_by_added_family.remove(family))
+            .flatten()
             .collect::<FxHashSet<_>>();
-        // A primary CTFont can retain the removed descriptors in its cascade list.
-        for (key, font_ids) in &self.font_ids_by_font_key {
-            if key.font_fallbacks.as_ref().is_some_and(|fallbacks| {
-                fallbacks
-                    .fallback_list()
-                    .iter()
-                    .any(|family| removed_families.contains(family))
-            }) {
-                removed_font_ids.extend(font_ids.iter().copied());
-            }
+        for ids in self.font_ids_by_added_family.values_mut() {
+            ids.retain(|id| !removed_font_ids.contains(id));
         }
         for font_id in &removed_font_ids {
             if let Some(font) = self.fonts.get_mut(font_id.0) {
@@ -406,7 +414,6 @@ impl AppleTextSystemState {
             if let Some(has_color) = self.has_color_glyphs.get_mut(font_id.0) {
                 *has_color = false;
             }
-            self.postscript_names_by_font_id.remove(font_id);
         }
         self.font_ids_by_postscript_name
             .retain(|_, font_id| !removed_font_ids.contains(font_id));
@@ -531,10 +538,17 @@ impl AppleTextSystemState {
             }
             let font_id = FontId(self.fonts.len());
             font_ids.push(font_id);
-            self.font_ids_by_postscript_name
-                .insert(postscript_name.clone(), font_id);
-            self.postscript_names_by_font_id
-                .insert(font_id, postscript_name);
+            if let Some(ids) = self.font_ids_by_added_family.get_mut(name) {
+                ids.insert(font_id);
+            }
+            if let Some(fallbacks) = fallbacks {
+                for family in fallbacks.fallback_list() {
+                    if let Some(ids) = self.font_ids_by_added_family.get_mut(family) {
+                        ids.insert(font_id);
+                    }
+                }
+            }
+            self.font_ids_by_postscript_name.insert(postscript_name, font_id);
             self.has_color_glyphs.push(has_color_glyphs(&font));
             self.fonts.push(Some(font));
         }
@@ -555,10 +569,10 @@ impl AppleTextSystemState {
             *font_id
         } else {
             let font_id = FontId(self.fonts.len());
-            self.font_ids_by_postscript_name
-                .insert(postscript_name.clone(), font_id);
-            self.postscript_names_by_font_id
-                .insert(font_id, postscript_name);
+            self.font_ids_by_postscript_name.insert(postscript_name, font_id);
+            if let Some(ids) = self.font_ids_by_added_family.get_mut(&requested_font.family_name()) {
+                ids.insert(font_id);
+            }
             let font =
                 font_kit::font::Font::from_core_graphics_font(requested_font.copy_to_CGFont());
             self.has_color_glyphs.push(has_color_glyphs(&font));
@@ -1226,6 +1240,37 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn adding_faces_refreshes_primary_and_fallback_selections() -> anyhow::Result<()> {
+        let fonts = AppleTextSystem::new();
+        let mut primary = gpui::font("Helvetica");
+        primary.fallbacks = Some(gpui::FontFallbacks::from_fonts(vec!["Lilex".into()]));
+        let before = fonts.font_id(&primary)?;
+        fonts.add_fonts(vec![std::borrow::Cow::Borrowed(include_bytes!(
+            "../../../assets/fonts/lilex/Lilex-Regular.ttf"
+        ))])?;
+        let after = fonts.font_id(&primary)?;
+        assert_ne!(before, after);
+        let requested = gpui::font("Lilex").bold();
+        let regular = fonts.font_id(&requested)?;
+        fonts.add_fonts(vec![std::borrow::Cow::Borrowed(include_bytes!(
+            "../../../assets/fonts/lilex/Lilex-Bold.ttf"
+        ))])?;
+        let bold = fonts.font_id(&requested)?;
+        assert_ne!(bold, regular);
+        assert_ne!(fonts.font_id(&primary)?, after);
+        assert!(fonts.glyph_for_char(regular, 'm').is_some());
+        assert_eq!(
+            fonts.0.read().font(bold)?.postscript_name().as_deref(),
+            Some("Lilex-Bold")
+        );
+        fonts.remove_fonts(std::slice::from_ref(&requested.family))?;
+        assert!(fonts.glyph_for_char(before, 'm').is_some());
+        assert!(fonts.glyph_for_char(after, 'm').is_none());
+        assert!(fonts.glyph_for_char(bold, 'm').is_none());
+        Ok(())
     }
 
     #[test]
