@@ -486,3 +486,38 @@ fn surface_target_clips_to_the_mask_and_viewport() {
         None
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn custom_surface_preserves_pixels_and_filters_only_when_scaled() -> anyhow::Result<()> {
+    let mut renderer = WgpuHeadlessRenderer::new()?;
+    let producer = crate::WgpuSurfaceProducer::new(|frame| {
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let texture = create_surface_texture(
+            frame.device,
+            device_size(2, 1),
+            format,
+            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        );
+        frame.queue.write_texture(
+            texture.as_image_copy(),
+            &[255, 0, 0, 255, 0, 0, 255, 255],
+            wgpu::TexelCopyBufferLayout::default(),
+            texture.size(),
+        );
+        Some(crate::WgpuSurfaceTexture {
+            view: texture.create_view(&wgpu::TextureViewDescriptor::default()),
+            format,
+        })
+    });
+    let mut scene = Scene::default();
+    scene.insert_primitive(custom_surface(1.0, 2.0, 2.0, 1.0, producer.clone()));
+    scene.insert_primitive(custom_surface(4.0, 3.0, 3.0, 1.0, producer));
+    scene.finish();
+
+    let image = renderer.render_scene_to_image(&scene, device_size(7, 1))?;
+    assert_eq!(image.get_pixel(1, 0).0, RED);
+    assert_eq!(image.get_pixel(2, 0).0, BLUE);
+    assert_pixel(&image, 5, 0, [128, 0, 128, 255]);
+    renderer.check_gpu_errors()
+}
