@@ -69,6 +69,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Fixed
 
+- gpui_platform_linux: Retry failed Wayland renders with increasing delays so windows recover without waiting for another resize.
 - gpui_renderer_wgpu: Recover when the GPU fails to allocate a depth texture so a window can draw again without another resize.
 - gpui: Fix the FreeBSD dispatcher build.
 - gpui_platform_apple: Shape characters a font lacks with the fonts it lists as fallbacks on macOS and iOS when the app added those fonts with `add_fonts`. Core Text looked fallback families up only among installed fonts and used a system font instead. ([#380](https://github.com/zed-industries/gpui/pull/380))
