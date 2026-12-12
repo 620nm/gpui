@@ -1528,6 +1528,7 @@ enum InputModality {
 
 /// What painting a glyph needs from the window.
 pub(crate) struct GlyphPaintState {
+    local_content_mask: ContentMask<ScaledPixels>,
     transformation: TransformationMatrix,
     content_mask: ContentMask<ScaledPixels>,
     resolved_font: Option<(FontId, Pixels)>,
@@ -4132,6 +4133,7 @@ impl Window {
             thickness: self.snap_stroke(style.thickness),
             wavy: style.wavy.into(),
             transformation: self.scaled_element_transformation(),
+            local_content_mask: self.snapped_local_content_mask(),
         }
     }
 
@@ -4187,6 +4189,15 @@ impl Window {
     fn snapped_content_mask(&self) -> ContentMask<ScaledPixels> {
         ContentMask {
             bounds: self.cover_bounds(self.window_content_mask().bounds),
+        }
+    }
+
+    /// The content mask in the coordinates the elements are laid out in, which clips
+    /// transformed primitives in their own space.
+    #[inline]
+    fn snapped_local_content_mask(&self) -> ContentMask<ScaledPixels> {
+        ContentMask {
+            bounds: self.cover_bounds(self.content_mask().bounds),
         }
     }
 
@@ -5571,6 +5582,7 @@ impl Window {
 
         let scale_factor = self.scale_factor();
         let content_mask = self.snapped_content_mask();
+        let local_content_mask = self.snapped_local_content_mask();
         let opacity = self.element_opacity();
         let transformation = self.scaled_element_transformation();
         for shadow in shadows {
@@ -5596,6 +5608,7 @@ impl Window {
                 inset: false.into(),
                 pad: 0,
                 transformation,
+                local_content_mask,
             });
         }
     }
@@ -5613,6 +5626,7 @@ impl Window {
 
         let scale_factor = self.scale_factor();
         let content_mask = self.snapped_content_mask();
+        let local_content_mask = self.snapped_local_content_mask();
         let opacity = self.element_opacity();
         let element_bounds = self.cover_bounds(bounds);
         let element_corner_radii = corner_radii.scale(scale_factor);
@@ -5643,6 +5657,7 @@ impl Window {
                 inset: true.into(),
                 pad: 0,
                 transformation,
+                local_content_mask,
             });
         }
     }
@@ -5714,6 +5729,7 @@ impl Window {
             border_widths: snapped_border_widths,
             border_style: quad.border_style,
             transformation: self.scaled_element_transformation(),
+            local_content_mask: self.snapped_local_content_mask(),
             pad: [0; 2],
         };
         self.insert_quad(quad);
@@ -5876,6 +5892,7 @@ impl Window {
             color: style.color.unwrap_or_default().opacity(opacity),
             wavy: false.into(),
             transformation: self.scaled_element_transformation(),
+            local_content_mask: self.snapped_local_content_mask(),
         });
     }
 
@@ -5905,6 +5922,7 @@ impl Window {
     /// it once rather than for every glyph.
     pub(crate) fn glyph_paint_state(&self) -> GlyphPaintState {
         GlyphPaintState {
+            local_content_mask: self.snapped_local_content_mask(),
             transformation: self.scaled_element_transformation(),
             content_mask: self.snapped_content_mask(),
             resolved_font: None,
@@ -5981,6 +5999,7 @@ impl Window {
                     pad: 0,
                     bounds,
                     content_mask: state.content_mask,
+                    local_content_mask: state.local_content_mask,
                     color: state.color,
                     tile,
                     transformation: state.transformation,
@@ -5991,6 +6010,7 @@ impl Window {
                     animation: SpriteAnimationId::NONE,
                     bounds,
                     content_mask: state.content_mask,
+                    local_content_mask: state.local_content_mask,
                     color: state.color,
                     tile,
                     transformation: state.transformation,
@@ -6059,6 +6079,7 @@ impl Window {
                 bounds,
                 corner_radii: Default::default(),
                 content_mask: state.content_mask,
+                local_content_mask: state.local_content_mask,
                 transformation: state.transformation,
                 tile,
                 opacity: self.element_opacity,
@@ -6135,6 +6156,13 @@ impl Window {
             .map_size(|size| size.ceil());
 
         let element_transformation = self.scaled_element_transformation();
+        // The SVG's own transformation, which may be animated, sits between its sprite and
+        // the element's coordinates, so clipping it is left to the window's content mask.
+        let local_content_mask = if animation.is_none() && transformation == TransformationMatrix::unit() {
+            self.snapped_local_content_mask()
+        } else {
+            ContentMask { bounds: final_bounds }
+        };
         let sprite = MonochromeSprite {
             order: 0,
             animation: SpriteAnimationId::NONE,
@@ -6143,6 +6171,7 @@ impl Window {
             color: color.opacity(element_opacity),
             tile,
             transformation: element_transformation.compose(transformation),
+            local_content_mask,
         };
         match animation {
             Some(animation) => self
@@ -6274,6 +6303,7 @@ impl Window {
             tile: sub_tile,
             opacity,
             transformation: self.scaled_element_transformation(),
+            local_content_mask: self.snapped_local_content_mask(),
         });
         Ok(())
     }
@@ -12232,6 +12262,38 @@ mod tests {
                 point(px(25.), px(25.)),
                 point(px(50.), px(50.))
             ))
+        );
+    }
+
+    #[gpui::test]
+    fn content_masks_within_a_turned_element_clip_in_its_coordinates(cx: &mut TestAppContext) {
+        // Turned an eighth around (50, 50), the child's clip, (0, 0) to (100, 20), is no
+        // longer a rectangle on screen, so the quad is clipped to it in its own
+        // coordinates, and only to the clip's bounds in window coordinates.
+        draw_transformed(
+            cx,
+            || {
+                div()
+                    .absolute()
+                    .size(px(100.))
+                    .transform(Transformation::rotate(radians(std::f32::consts::FRAC_PI_4)))
+                    .child(
+                        div()
+                            .w(px(100.))
+                            .h(px(20.))
+                            .overflow_hidden()
+                            .child(div().size(px(100.)).bg(crate::red())),
+                    )
+                    .into_any_element()
+            },
+            |window, _| {
+                let quad = window.rendered_frame.scene.quads[0];
+                assert_eq!(
+                    quad.local_content_mask.bounds,
+                    scaled_bounds(0., 0., 100., 20., window)
+                );
+                assert!(quad.content_mask.bounds.size.height.0 > 20. * window.scale_factor());
+            },
         );
     }
 

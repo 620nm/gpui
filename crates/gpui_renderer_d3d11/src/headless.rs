@@ -338,6 +338,7 @@ mod tests {
             corner_radii: Corners::default(),
             border_widths: Edges::default(),
             transformation: gpui::TransformationMatrix::unit(),
+            local_content_mask: ContentMask { bounds },
             pad: [0; 2],
         }
     }
