@@ -35,6 +35,10 @@ name = "font-fallback-test"
 path = "font_fallback_test.rs"
 
 [[bin]]
+name = "mirror-test"
+path = "mirror_test.rs"
+
+[[bin]]
 name = "queue-test"
 path = "queue_test.rs"
 
