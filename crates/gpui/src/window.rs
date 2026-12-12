@@ -13759,7 +13759,11 @@ mod tests {
         // Both parents place the clip at (25, 25). Moving the child up and left makes
         // its background and hitbox cover the entire top-left arc.
         for (parent, side, radius) in [
-            (Transformation::translate(point(px(25.), px(25.))), 100., 24.),
+            (
+                Transformation::translate(point(px(25.), px(25.))),
+                100.,
+                24.,
+            ),
             (Transformation::scale(size(0.5, 0.5)), 50., 12.),
         ] {
             draw_transformed(
