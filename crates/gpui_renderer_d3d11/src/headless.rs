@@ -444,6 +444,7 @@ mod tests {
             opacity: 1.0,
             bounds,
             content_mask: ContentMask { bounds },
+            transformation: gpui::TransformationMatrix::unit(),
             corner_radii: Corners::default(),
         });
         scene.finish();
