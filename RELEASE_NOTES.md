@@ -86,6 +86,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 ### Fixed
 
 - gpui: Preserve rounded parent clips through nested transforms and smooth rotated corners in local coordinates.
+- gpui: Preserve rounded overflow clips between nested translations and positive uniform scales when painting and hit testing.
 
 - gpui_platform_linux: Preserve rapid X11 key releases and suppress only adjacent legacy repeat pairs.
 - gpui_platform_web: Deliver key and modifier releases after focus moves elsewhere on the page, including physical positions for keys pressed in GPUI.
