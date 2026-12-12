@@ -782,6 +782,100 @@ pub enum ImeInput {
     SetMarkedText(String, Option<Range<usize>>),
     UnmarkText,
     DeleteText,
+    DeleteSurroundingText {
+        before_length: usize,
+        after_length: usize,
+    },
+}
+
+/// Applies a zwp_text_input_v3 `delete_surrounding_text` request. Its lengths
+/// are UTF-8 bytes before the selection's start and after its end, counted
+/// once the preedit is removed.
+fn delete_surrounding_text(
+    input_handler: &mut PlatformInputHandler,
+    before_length: usize,
+    after_length: usize,
+) {
+    if let Some(marked) = input_handler.marked_text_range() {
+        input_handler.replace_text_in_range(Some(marked), "");
+    }
+    let Some(selection) = input_handler.selected_text_range(false) else {
+        return;
+    };
+    let selection = selection.range;
+    // Every UTF-16 code unit takes at least one UTF-8 byte, so reading as
+    // many code units as the request has bytes covers it.
+    let editable_range = input_handler
+        .text_input_editable_range()
+        .unwrap_or(0..usize::MAX);
+    if selection.start > selection.end
+        || selection.start < editable_range.start
+        || selection.end > editable_range.end
+    {
+        return;
+    }
+    let before_start = selection
+        .start
+        .saturating_sub(before_length)
+        .max(editable_range.start);
+    let after_end = selection
+        .end
+        .saturating_add(after_length)
+        .min(editable_range.end);
+    let mut adjusted = None;
+    let text_before = input_handler.text_for_range(before_start..selection.start, &mut adjusted);
+    if adjusted.is_some_and(|range| range.end != selection.start) {
+        return;
+    }
+    let mut adjusted = None;
+    let text_after = input_handler.text_for_range(selection.end..after_end, &mut adjusted);
+    if adjusted.is_some_and(|range| range.start != selection.end) {
+        return;
+    }
+    let Some((before, after)) = surrounding_text_deletion(
+        &selection,
+        &text_before.unwrap_or_default(),
+        before_length,
+        &text_after.unwrap_or_default(),
+        after_length,
+    ) else {
+        return;
+    };
+    if before.start < editable_range.start || after.end > editable_range.end {
+        return;
+    }
+    if before.is_empty() && after.is_empty() {
+        return;
+    }
+    let new_selection = before.start..selection.end - before.len();
+    // Delete after the selection first, so the range before it stays valid.
+    if !after.is_empty() {
+        input_handler.replace_text_in_range(Some(after), "");
+    }
+    if !before.is_empty() {
+        input_handler.replace_text_in_range(Some(before), "");
+    }
+    if !selection.is_empty() {
+        input_handler.set_selected_text_range(new_selection);
+    }
+}
+
+/// The UTF-16 ranges around `selection` that a `delete_surrounding_text`
+/// request removes, given the text just before and just after the selection.
+/// Lengths past that text stop at its edge; a length that ends inside a
+/// character is rejected.
+fn surrounding_text_deletion(
+    selection: &Range<usize>,
+    text_before: &str,
+    before_length: usize,
+    text_after: &str,
+    after_length: usize,
+) -> Option<(Range<usize>, Range<usize>)> {
+    let before = text_before.get(text_before.len().saturating_sub(before_length)..)?;
+    let after = text_after.get(..after_length.min(text_after.len()))?;
+    let before_start = selection.start.checked_sub(before.encode_utf16().count())?;
+    let after_end = selection.end.checked_add(after.encode_utf16().count())?;
+    Some((before_start..selection.start, selection.end..after_end))
 }
 
 impl Drop for WaylandWindow {
@@ -1515,6 +1609,12 @@ impl WaylandWindowStatePtr {
                 }
                 ImeInput::UnmarkText => {
                     input_handler.unmark_text();
+                }
+                ImeInput::DeleteSurroundingText {
+                    before_length,
+                    after_length,
+                } => {
+                    delete_surrounding_text(&mut input_handler, before_length, after_length);
                 }
                 ImeInput::DeleteText => {
                     if let Some(marked) = input_handler.marked_text_range() {
@@ -2751,5 +2851,56 @@ mod rounded_rect_tests {
             let area = Bounds::new(point(10, 20), dimensions);
             assert!(rectangles(area, Corners::all(px(4.0))).is_empty());
         }
+    }
+}
+
+#[cfg(test)]
+mod surrounding_text_deletion_tests {
+    use super::surrounding_text_deletion;
+
+    #[test]
+    fn converts_byte_lengths_to_utf16_ranges() {
+        assert_eq!(
+            surrounding_text_deletion(&(5..5), "hello", 2, " world", 3),
+            Some((3..5, 5..8))
+        );
+        // "é" is two bytes and one code unit, "😀" four bytes and two.
+        assert_eq!(
+            surrounding_text_deletion(&(3..3), "aé", 2, "😀b", 4),
+            Some((2..3, 3..5))
+        );
+    }
+
+    #[test]
+    fn keeps_the_selection() {
+        assert_eq!(
+            surrounding_text_deletion(&(2..4), "ab", 1, "ef", 1),
+            Some((1..2, 4..5))
+        );
+    }
+
+    #[test]
+    fn stops_at_the_edge_of_the_text() {
+        assert_eq!(
+            surrounding_text_deletion(&(2..2), "ab", 10, "", 10),
+            Some((0..2, 2..2))
+        );
+        assert_eq!(
+            surrounding_text_deletion(&(0..0), "", 0, "", 0),
+            Some((0..0, 0..0))
+        );
+    }
+
+    #[test]
+    fn rejects_overflowing_offsets() {
+        let end = usize::MAX;
+        assert_eq!(surrounding_text_deletion(&(end..end), "", 0, "a", 1), None);
+        assert_eq!(surrounding_text_deletion(&(0..0), "a", 1, "", 0), None);
+    }
+
+    #[test]
+    fn rejects_lengths_inside_a_character() {
+        assert_eq!(surrounding_text_deletion(&(1..1), "é", 1, "", 0), None);
+        assert_eq!(surrounding_text_deletion(&(0..0), "", 0, "😀", 2), None);
     }
 }
