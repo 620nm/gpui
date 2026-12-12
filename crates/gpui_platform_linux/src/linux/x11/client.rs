@@ -65,8 +65,8 @@ use gpui::{
     AnyWindowHandle, Bounds, ClipboardItem, CursorStyle, FileDropEvent, FrameRequestSource,
     Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, Pixels, PlatformDisplay,
     PlatformFrameSignal, PlatformInput, PlatformKeyboardLayout, PlatformWindow, Point,
-    RequestFrameOptions, ScrollDelta, Size, TouchPhase, WindowButtonLayout, WindowParams,
-    WindowVisibility, point, px,
+    RequestFrameOptions, ScrollDelta, Size, TouchEvent, TouchId, TouchPhase, WindowButtonLayout,
+    WindowParams, WindowVisibility, point, px,
 };
 use gpui_renderer_wgpu::{CompositorGpuHint, GpuContext};
 
@@ -164,6 +164,7 @@ pub struct Xdnd {
 
 #[derive(Debug)]
 struct PointerDeviceState {
+    direct_touch: bool,
     horizontal: ScrollAxisState,
     vertical: ScrollAxisState,
 }
@@ -241,6 +242,7 @@ pub struct X11ClientState {
     pointer_device_states: BTreeMap<xinput::DeviceId, PointerDeviceState>,
 
     pub(crate) supports_xinput_gestures: bool,
+    pub(crate) supports_xinput_touch: bool,
 
     pub(crate) common: Rc<RefCell<LinuxCommon>>,
     pub(crate) clipboard: Clipboard,
@@ -407,11 +409,14 @@ impl X11Connection {
         );
         let supports_xinput_gestures = xinput_version.major_version > 2
             || (xinput_version.major_version == 2 && xinput_version.minor_version >= 4);
+        let supports_xinput_touch = xinput_version.major_version > 2
+            || (xinput_version.major_version == 2 && xinput_version.minor_version >= 2);
         log::info!(
-            "XInput version: {}.{}, gesture support: {}",
+            "XInput version: {}.{}, gesture support: {}, touch support: {}",
             xinput_version.major_version,
             xinput_version.minor_version,
             supports_xinput_gestures,
+            supports_xinput_touch,
         );
 
         let pointer_device_states =
@@ -583,6 +588,7 @@ impl X11Connection {
                 pointer_device_states,
 
                 supports_xinput_gestures,
+                supports_xinput_touch,
 
                 clipboard,
                 clipboard_item: None,
@@ -1515,10 +1521,30 @@ impl X11Client {
                     phase: gpui::TouchPhase::Ended,
                 }));
             }
+            Event::XinputTouchBegin(event) => self.handle_touch_event(event, TouchPhase::Started),
+            Event::XinputTouchUpdate(event) => self.handle_touch_event(event, TouchPhase::Moved),
+            Event::XinputTouchEnd(event) => self.handle_touch_event(event, TouchPhase::Ended),
             _ => {}
         };
 
         Some(())
+    }
+
+    fn handle_touch_event(&self, event: xinput::TouchBeginEvent, phase: TouchPhase) {
+        let Some(window) = self.get_window(event.event) else {
+            return;
+        };
+        let state = self.0.borrow();
+        let Some(touch) = touch_event(
+            &state.pointer_device_states,
+            &event,
+            phase,
+            state.scale_factor,
+        ) else {
+            return;
+        };
+        drop(state);
+        window.handle_input(PlatformInput::Touch(touch));
     }
 
     fn handle_xim_callback_event(&self, event: XimCallbackEvent) {
@@ -1725,6 +1751,7 @@ impl X11Client {
         let appearance = state.common.borrow().appearance;
         let compositor_gpu = state.compositor_gpu.take();
         let supports_xinput_gestures = state.supports_xinput_gestures;
+        let supports_xinput_touch = state.supports_xinput_touch;
         let is_bgr = state
             .resource_database
             .get_string("Xft.rgba", "Xft.Rgba")
@@ -1745,6 +1772,7 @@ impl X11Client {
             appearance,
             parent_window,
             supports_xinput_gestures,
+            supports_xinput_touch,
             is_bgr,
         )?;
         check_reply(
@@ -2508,12 +2536,19 @@ fn current_pointer_device_states(
                     .iter()
                     .find(|data| data.scroll_type == xinput::ScrollType::VERTICAL)
                     .map(|data| scroll_data_to_axis_state(data, old_vertical));
-                if horizontal.is_none() && vertical.is_none() {
+                let direct_touch = info.classes.iter().any(|class| {
+                    class
+                        .data
+                        .as_touch()
+                        .is_some_and(|touch| touch.mode == xinput::TouchMode::DIRECT)
+                });
+                if !direct_touch && horizontal.is_none() && vertical.is_none() {
                     None
                 } else {
                     Some((
                         info.deviceid,
                         PointerDeviceState {
+                            direct_touch,
                             horizontal: horizontal.unwrap_or_else(Default::default),
                             vertical: vertical.unwrap_or_else(Default::default),
                         },
@@ -2525,6 +2560,30 @@ fn current_pointer_device_states(
         log::error!("Found no xinput mouse pointers.");
     }
     Some(pointer_device_states)
+}
+
+fn touch_event(
+    devices: &BTreeMap<xinput::DeviceId, PointerDeviceState>,
+    event: &xinput::TouchBeginEvent,
+    phase: TouchPhase,
+    scale_factor: f32,
+) -> Option<TouchEvent> {
+    // Touchpads report dependent touches alongside scroll and pinch events.
+    if !devices.get(&event.sourceid)?.direct_touch {
+        return None;
+    }
+    // XI2 reports signed 16.16 fixed-point coordinates in device pixels.
+    let units_per_pixel = 65536. * scale_factor;
+    Some(TouchEvent {
+        id: TouchId(u64::from(event.detail)),
+        phase,
+        position: point(
+            px(event.event_x as f32 / units_per_pixel),
+            px(event.event_y as f32 / units_per_pixel),
+        ),
+        predicted_position: None,
+        force: None,
+    })
 }
 
 /// Returns true if the device is a pointer device. Does not include pointer device groups.
@@ -3030,6 +3089,40 @@ mod tests {
             }
             assert_eq!(summarize(&events), expected, "{name}");
         }
+    }
+
+    #[test]
+    fn direct_touch_uses_source_device_and_scaled_window_coordinates() {
+        let event = xinput::TouchBeginEvent {
+            deviceid: 2,
+            sourceid: 8,
+            detail: 42,
+            event_x: 21 << 15,
+            event_y: -3 << 16,
+            ..Default::default()
+        };
+        let mut devices = BTreeMap::new();
+        for (device, direct_touch) in [(2, false), (8, true)] {
+            devices.insert(
+                device,
+                PointerDeviceState {
+                    direct_touch,
+                    horizontal: ScrollAxisState::default(),
+                    vertical: ScrollAxisState::default(),
+                },
+            );
+        }
+        for phase in [TouchPhase::Started, TouchPhase::Moved, TouchPhase::Ended] {
+            let touch = touch_event(&devices, &event, phase, 2.).expect("direct touch");
+            assert_eq!(touch.id, TouchId(42));
+            assert_eq!(touch.phase, phase);
+            assert_eq!(touch.position, point(px(5.25), px(-1.5)));
+        }
+        let dependent = xinput::TouchBeginEvent {
+            sourceid: 2,
+            ..event
+        };
+        assert!(touch_event(&devices, &dependent, TouchPhase::Started, 2.).is_none());
     }
 
     fn test_keymap(layouts: &str) -> xkbc::Keymap {
