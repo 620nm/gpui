@@ -209,7 +209,7 @@ impl WebWindowInner {
         event_name: &'static str,
         handler: impl FnMut(JsValue) + 'static,
     ) -> EventListenerHandle {
-        EventListenerHandle::add(self.ime_mirror.event_target(), event_name, handler)
+        EventListenerHandle::add(self.ime_mirror.listener_target(), event_name, handler)
     }
 
     fn listen_non_passive(
