@@ -2829,8 +2829,14 @@ mod presentation_state_tests {
         let failed = FrameLoop::PresentationFailed;
         assert_eq!(retry.retry_interval(failed, 0), None);
         assert_eq!(retry.retry_interval(failed, 1), Some(FRAME_RETRY_INTERVAL));
-        assert_eq!(retry.retry_interval(failed, 2), Some(FRAME_RETRY_INTERVAL * 2));
-        assert_eq!(retry.retry_interval(failed, 7), Some(FRAME_RETRY_INTERVAL * 64));
+        assert_eq!(
+            retry.retry_interval(failed, 2),
+            Some(FRAME_RETRY_INTERVAL * 2)
+        );
+        assert_eq!(
+            retry.retry_interval(failed, 7),
+            Some(FRAME_RETRY_INTERVAL * 64)
+        );
         assert_eq!(
             retry.retry_interval(failed, u32::MAX),
             Some(FRAME_RETRY_INTERVAL * 64)
@@ -2842,7 +2848,10 @@ mod presentation_state_tests {
             Some(FRAME_RETRY_INTERVAL)
         );
         let initial = PresentationState::Unpresented.failed();
-        assert_eq!(initial.retry_interval(failed, 0), Some(FRAME_RETRY_INTERVAL));
+        assert_eq!(
+            initial.retry_interval(failed, 0),
+            Some(FRAME_RETRY_INTERVAL)
+        );
     }
 
     #[test]
