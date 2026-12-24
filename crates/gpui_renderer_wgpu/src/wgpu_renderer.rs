@@ -2234,6 +2234,11 @@ impl WgpuRenderer {
         std::mem::take(&mut self.needs_redraw)
     }
 
+    /// Driver settling time after a lost device. Windows schedules the next
+    /// recovery on vsync instead of blocking its window message loop.
+    #[cfg(not(target_family = "wasm"))]
+    pub const RECOVERY_DELAY: std::time::Duration = std::time::Duration::from_millis(350);
+
     /// Recovers from a lost GPU device by recreating the renderer with a new context.
     ///
     /// Call this after detecting `device_lost()` returns true.
@@ -2278,7 +2283,8 @@ impl WgpuRenderer {
             // recreate the context without software renderers. If this fails
             // the caller should request another frame and retry — the real GPU
             // may need more time to come back (e.g. after suspend/resume).
-            std::thread::sleep(std::time::Duration::from_millis(350));
+            #[cfg(not(target_os = "windows"))]
+            std::thread::sleep(Self::RECOVERY_DELAY);
 
             let instance = WgpuContext::instance(Some(Box::new(window.clone())));
             let surface = create_surface(&instance, window_handle.as_raw())?;
@@ -2587,16 +2593,6 @@ impl WgpuHeadlessRenderer {
     }
 
     fn ensure_render_target(&mut self, size: Size<DevicePixels>) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            size.width.0 > 0 && size.height.0 > 0,
-            "invalid headless render target size: {size:?}"
-        );
-        anyhow::ensure!(
-            size.width.0 as u32 <= self.core.max_texture_size
-                && size.height.0 as u32 <= self.core.max_texture_size,
-            "headless render target size {size:?} exceeds maximum texture dimension {}",
-            self.core.max_texture_size
-        );
         if self
             .render_target
             .as_ref()
@@ -2605,27 +2601,7 @@ impl WgpuHeadlessRenderer {
             return Ok(());
         }
 
-        let texture = self
-            .core
-            .resources
-            .device
-            .create_texture(&wgpu::TextureDescriptor {
-                label: Some("headless_render_target"),
-                size: wgpu::Extent3d {
-                    width: size.width.0 as u32,
-                    height: size.height.0 as u32,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: self.core.target_format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-                view_formats: &[],
-                texture_binding_view_dimension: None,
-            });
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        self.render_target = Some(HeadlessRenderTarget { texture, view });
+        self.render_target = Some(HeadlessRenderTarget::new(&self.core, size)?);
         Ok(())
     }
 
@@ -2694,8 +2670,75 @@ impl WgpuHeadlessRenderer {
             .render_target
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("Headless render target was not created"))?;
-        let width = target.texture.width();
-        let height = target.texture.height();
+        let image = target.read_image(&self.core)?;
+        self.check_gpu_errors()?;
+        Ok(image)
+    }
+}
+
+#[cfg(all(not(target_family = "wasm"), feature = "test-support"))]
+impl WgpuRenderer {
+    /// Renders without presenting, using this window's device, atlas and current drawable size.
+    pub fn render_to_image(&mut self, scene: &Scene) -> Result<image::RgbaImage> {
+        let size = self.viewport_size();
+        let core = self.core_mut().context("window renderer is unavailable")?;
+        let target = HeadlessRenderTarget::new(core, size)?;
+        core.render_frame(scene, &target.view, size, wgpu::Color::TRANSPARENT, None)?;
+        let image = target.read_image(core)?;
+        anyhow::ensure!(!self.device_lost(), "GPU device lost during capture");
+        if let Some(error) = self
+            .device_errors
+            .observe_error(&mut self.observed_error_generation)
+        {
+            anyhow::bail!("GPU error during capture: {error}");
+        }
+        Ok(image)
+    }
+}
+
+#[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
+impl HeadlessRenderTarget {
+    fn new(core: &WgpuRendererCore, size: Size<DevicePixels>) -> Result<Self> {
+        anyhow::ensure!(
+            size.width.0 > 0 && size.height.0 > 0,
+            "invalid headless render target size: {size:?}"
+        );
+        anyhow::ensure!(
+            size.width.0 as u32 <= core.max_texture_size
+                && size.height.0 as u32 <= core.max_texture_size,
+            "headless render target size {size:?} exceeds maximum texture dimension {}",
+            core.max_texture_size
+        );
+        let texture = core
+            .resources
+            .device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("headless_render_target"),
+                size: wgpu::Extent3d {
+                    width: size.width.0 as u32,
+                    height: size.height.0 as u32,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: core.target_format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        Ok(Self { texture, view })
+    }
+
+    fn read_image(&self, core: &WgpuRendererCore) -> Result<image::RgbaImage> {
+        let swap_channels = match self.texture.format().remove_srgb_suffix() {
+            wgpu::TextureFormat::Bgra8Unorm => true,
+            wgpu::TextureFormat::Rgba8Unorm => false,
+            other => anyhow::bail!("Unsupported readback texture format: {other:?}"),
+        };
+        let width = self.texture.width();
+        let height = self.texture.height();
         let bytes_per_row = width
             .checked_mul(4)
             .ok_or_else(|| anyhow::anyhow!("Headless render target row size overflowed"))?;
@@ -2706,12 +2749,11 @@ impl WgpuHeadlessRenderer {
             .checked_mul(u64::from(height))
             .ok_or_else(|| anyhow::anyhow!("Headless readback buffer size overflowed"))?;
         anyhow::ensure!(
-            buffer_size <= self.core.resources.device.limits().max_buffer_size,
+            buffer_size <= core.resources.device.limits().max_buffer_size,
             "Headless readback buffer size {buffer_size} exceeds maximum buffer size {}",
-            self.core.resources.device.limits().max_buffer_size
+            core.resources.device.limits().max_buffer_size
         );
-        let readback_buffer = self
-            .core
+        let readback_buffer = core
             .resources
             .device
             .create_buffer(&wgpu::BufferDescriptor {
@@ -2721,15 +2763,14 @@ impl WgpuHeadlessRenderer {
                 mapped_at_creation: false,
             });
         let mut encoder =
-            self.core
-                .resources
+            core.resources
                 .device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("headless_readback_encoder"),
                 });
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
-                texture: &target.texture,
+                texture: &self.texture,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
@@ -2748,8 +2789,7 @@ impl WgpuHeadlessRenderer {
                 depth_or_array_layers: 1,
             },
         );
-        let submission = self
-            .core
+        let submission = core
             .resources
             .queue
             .submit(std::iter::once(encoder.finish()))
@@ -2762,8 +2802,7 @@ impl WgpuHeadlessRenderer {
                     log::error!("Headless readback receiver was dropped before mapping completed");
                 }
             });
-        self.core
-            .resources
+        core.resources
             .device
             .poll(wgpu::PollType::Wait {
                 submission_index: Some(submission),
@@ -2774,7 +2813,6 @@ impl WgpuHeadlessRenderer {
             .recv_timeout(std::time::Duration::from_secs(30))
             .map_err(|error| anyhow::anyhow!("Failed to receive headless mapping result: {error}"))?
             .map_err(|error| anyhow::anyhow!("Failed to map headless readback buffer: {error}"))?;
-        self.check_gpu_errors()?;
 
         let mapped_data = readback_buffer.slice(..).get_mapped_range()?;
         let pixel_capacity = usize::try_from(u64::from(bytes_per_row) * u64::from(height))
@@ -2789,7 +2827,7 @@ impl WgpuHeadlessRenderer {
         drop(mapped_data);
         readback_buffer.unmap();
 
-        if self.core.target_format == wgpu::TextureFormat::Bgra8Unorm {
+        if swap_channels {
             for pixel in pixels.chunks_exact_mut(4) {
                 pixel.swap(0, 2);
             }
