@@ -39,6 +39,15 @@ pub use platform::WindowsPlatform;
 #[cfg(all(feature = "d3d11", feature = "headless-renderer"))]
 pub use gpui_renderer_d3d11::D3D11HeadlessRenderer;
 
+#[cfg(all(
+    feature = "headless-renderer",
+    feature = "d3d11",
+    not(feature = "wgpu")
+))]
+pub use gpui_renderer_d3d11::D3D11HeadlessRenderer as WindowsHeadlessRenderer;
+#[cfg(all(feature = "headless-renderer", feature = "wgpu"))]
+pub use gpui_renderer_wgpu::WgpuHeadlessRenderer as WindowsHeadlessRenderer;
+
 /// Returns a new DirectWrite text system, without a [`WindowsPlatform`].
 ///
 /// A headless [`WindowsPlatform`] shapes no text, so code that needs real text shaping without a

@@ -1,12 +1,21 @@
-#[cfg(feature = "d3d11")]
-pub(crate) use gpui_renderer_d3d11::{
-    D3D11Renderer as GraphicsRenderer, D3D11Session as GraphicsSession,
-};
+#[cfg(feature = "wgpu")]
+mod wgpu;
 
-#[cfg(not(feature = "d3d11"))]
-pub(crate) use unavailable::{GraphicsRenderer, GraphicsSession};
+cfg_select! {
+    feature = "wgpu" => {
+        pub(crate) use wgpu::{GraphicsRenderer, GraphicsSession};
+    }
+    feature = "d3d11" => {
+        pub(crate) use gpui_renderer_d3d11::{
+            D3D11Renderer as GraphicsRenderer, D3D11Session as GraphicsSession,
+        };
+    }
+    _ => {
+        pub(crate) use unavailable::{GraphicsRenderer, GraphicsSession};
+    }
+}
 
-#[cfg(not(feature = "d3d11"))]
+#[cfg(not(any(feature = "d3d11", feature = "wgpu")))]
 mod unavailable {
     use std::sync::Arc;
 
@@ -19,7 +28,7 @@ mod unavailable {
 
     impl GraphicsSession {
         pub(crate) fn new(_disable_direct_composition: bool) -> Result<Self> {
-            anyhow::bail!(crate::graphics::WINDOWING_REQUIRES_D3D11)
+            anyhow::bail!(crate::graphics::WINDOWING_REQUIRES_RENDERER)
         }
 
         pub(crate) fn device_monitor(
@@ -79,4 +88,5 @@ mod unavailable {
         }
     }
 }
-pub(crate) const WINDOWING_REQUIRES_D3D11: &str = "Windows windowing requires the `d3d11` feature";
+pub(crate) const WINDOWING_REQUIRES_RENDERER: &str =
+    "Windows windowing requires the `d3d11` or `wgpu` feature";
