@@ -65,6 +65,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 - gpui_renderer_wgpu: Draw custom GPU textures in paint order using `gpui::surface` or `Window::paint_custom_surface` with a `WgpuSurfaceProducer`. Metal and DirectX skip custom sources.
 - gpui: Expose `Window::with_element_transformation` and `Transformation::into_matrix` for custom elements.
 - gpui: Add `Styled::transform` to rotate, scale and translate elements and their hitboxes after layout.
+- gpui_platform: Select the wgpu renderer on Windows with the `windows-wgpu` feature for both native windows and headless rendering. Direct3D 11 remains the default.
 - gpui: `gpui::queue` and its `PriorityQueueSender` and `PriorityQueueReceiver` re-exports are available on every target. They were limited to Windows, Linux, FreeBSD and the web unless the `test-support` or `bench-support` feature was on. ([#398](https://github.com/zed-industries/gpui/pull/398))
 - gpui: Add `MissingGlyph::for_text_indices`, which turns the text indices of glyphs that exhausted font fallback into one report per grapheme cluster, for platform text systems that implement `set_missing_glyph_sink`. ([#385](https://github.com/zed-industries/gpui/pull/385))
 - gpui_platform_macos, gpui_platform_windows: `App::on_missing_glyphs` reports graphemes no font covers, as it already did on Linux and the web. Core Text counts glyphs drawn from its LastResort placeholder font as missing. ([#385](https://github.com/zed-industries/gpui/pull/385))

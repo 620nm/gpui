@@ -155,9 +155,11 @@ impl WindowsWindowState {
         };
         let restore_from_minimized = None;
         let font_params = system_font_rendering_params();
-        #[cfg(feature = "d3d11")]
-        let font_params = font_params.into();
-        let mut renderer = graphics.create_renderer(hwnd, font_params)?;
+        let mut renderer = cfg_select! {
+            feature = "wgpu" => graphics.create_renderer(hwnd, client_bounds.size, font_params)?,
+            feature = "d3d11" => graphics.create_renderer(hwnd, font_params.into())?,
+            _ => graphics.create_renderer(hwnd, font_params)?,
+        };
         renderer.resize(client_bounds.size);
         let callbacks = Callbacks::default();
         let input_handler = None;
@@ -647,13 +649,19 @@ impl WindowsWindow {
     }
 }
 
+pub(crate) fn window_handle(hwnd: &HWND) -> Result<rwh::WindowHandle<'_>, rwh::HandleError> {
+    let handle = NonZeroIsize::new(hwnd.0 as isize).ok_or(rwh::HandleError::Unavailable)?;
+    let raw = rwh::Win32WindowHandle::new(handle);
+    // SAFETY: Both callers borrow the HWND on the window thread before WM_DESTROY.
+    Ok(unsafe { rwh::WindowHandle::borrow_raw(raw.into()) })
+}
+
 impl rwh::HasWindowHandle for WindowsWindow {
     fn window_handle(&self) -> std::result::Result<rwh::WindowHandle<'_>, rwh::HandleError> {
-        let raw = rwh::Win32WindowHandle::new(unsafe {
-            NonZeroIsize::new_unchecked(self.inner.hwnd.0 as isize)
-        })
-        .into();
-        Ok(unsafe { rwh::WindowHandle::borrow_raw(raw) })
+        if self.inner.destroyed.get() {
+            return Err(rwh::HandleError::Unavailable);
+        }
+        window_handle(&self.inner.hwnd)
     }
 }
 
@@ -968,7 +976,10 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn is_subpixel_rendering_supported(&self) -> bool {
-        true
+        cfg_select! {
+            feature = "wgpu" => self.state.renderer.borrow().supports_dual_source_blending(),
+            _ => true,
+        }
     }
 
     fn set_title(&mut self, title: &str) {
@@ -1112,11 +1123,19 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn draw(&self, scene: &Scene) {
-        self.state
-            .renderer
-            .borrow_mut()
-            .draw(scene, self.state.background_appearance.get())
-            .log_err();
+        if self.inner.destroyed.get() {
+            return;
+        }
+        let mut renderer = self.state.renderer.borrow_mut();
+        let background = self.state.background_appearance.get();
+        cfg_select! {
+            feature = "wgpu" => {
+                if renderer.draw_needs_refresh(scene, background) {
+                    self.state.force_render_pending.set(true);
+                }
+            }
+            _ => { renderer.draw(scene, background).log_err(); }
+        }
     }
 
     #[cfg(feature = "test-support")]

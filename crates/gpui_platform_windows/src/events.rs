@@ -17,7 +17,7 @@ use windows::{
     core::{Owned, PCWSTR, w},
 };
 
-#[cfg(feature = "d3d11")]
+#[cfg(all(feature = "d3d11", not(feature = "wgpu")))]
 use crate::graphics::GraphicsSession;
 use crate::*;
 use gpui::*;
@@ -164,7 +164,7 @@ impl WindowsWindowInner {
             WM_GPUI_CURSOR_STYLE_CHANGED
             | WM_GPUI_FORCE_UPDATE_WINDOW
             | WM_GPUI_START_EXTERNAL_DRAG => self.handle_gpui_events(handle, msg, wparam, lparam),
-            #[cfg(feature = "d3d11")]
+            #[cfg(all(feature = "d3d11", not(feature = "wgpu")))]
             WM_GPUI_GPU_DEVICE_LOST => self.handle_gpui_events(handle, msg, wparam, lparam),
             _ => None,
         };
@@ -253,7 +253,11 @@ impl WindowsWindowInner {
             should_resize_renderer = true;
         }
 
-        self.handle_size_change(new_size, scale_factor, should_resize_renderer);
+        self.handle_size_change(
+            new_size,
+            scale_factor,
+            should_resize_renderer || cfg!(feature = "wgpu"),
+        );
         Some(0)
     }
 
@@ -335,6 +339,9 @@ impl WindowsWindowInner {
 
     fn handle_destroy_msg(&self) -> Option<isize> {
         self.destroyed.set(true);
+        // WM_DESTROY can arrive before Drop when the window's owner closes.
+        #[cfg(feature = "wgpu")]
+        self.state.renderer.borrow_mut().destroy();
         // Windows also destroys owned windows when their owner is destroyed.
         self.unregister();
         let callback = { self.state.callbacks.close.take() };
@@ -1437,7 +1444,7 @@ impl WindowsWindowInner {
         match message {
             WM_GPUI_CURSOR_STYLE_CHANGED => self.handle_cursor_changed(lparam),
             WM_GPUI_FORCE_UPDATE_WINDOW => self.draw_window(handle, true),
-            #[cfg(feature = "d3d11")]
+            #[cfg(all(feature = "d3d11", not(feature = "wgpu")))]
             WM_GPUI_GPU_DEVICE_LOST => self.handle_device_lost(lparam),
             WM_GPUI_START_EXTERNAL_DRAG => self.handle_start_external_drag(handle),
             _ => unreachable!(),
@@ -1470,7 +1477,7 @@ impl WindowsWindowInner {
         Some(0)
     }
 
-    #[cfg(feature = "d3d11")]
+    #[cfg(all(feature = "d3d11", not(feature = "wgpu")))]
     fn handle_device_lost(&self, lparam: LPARAM) -> Option<isize> {
         if lparam.0 == 0 {
             return None;
@@ -1525,6 +1532,7 @@ impl WindowsWindowInner {
         }
 
         let force_render = force_render || self.state.force_render_pending.take();
+        #[cfg(not(feature = "wgpu"))]
         if force_render {
             // Re-enable drawing after a device loss recovery. The forced render
             // will rebuild the scene with fresh atlas textures.
@@ -1534,8 +1542,12 @@ impl WindowsWindowInner {
             (None, FrameRequestSource::NativeCallback),
             |(at, source)| (Some(at), source),
         );
+        let require_presentation = cfg_select! {
+            feature = "wgpu" => self.state.renderer.borrow().needs_present(),
+            _ => false,
+        };
         request_frame(RequestFrameOptions {
-            require_presentation: false,
+            require_presentation,
             force_render,
             signal_at,
             signal_source,

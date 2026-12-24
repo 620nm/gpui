@@ -34,7 +34,7 @@ use windows::{
     core::*,
 };
 
-use crate::graphics::{GraphicsSession, WINDOWING_REQUIRES_D3D11};
+use crate::graphics::{GraphicsSession, WINDOWING_REQUIRES_RENDERER};
 use crate::*;
 use gpui::*;
 use windows::Win32::Graphics::Gdi::{RDW_INVALIDATE, RedrawWindow};
@@ -185,8 +185,8 @@ impl Drop for PowerRequest {
 impl WindowsPlatform {
     pub fn new(headless: bool) -> Result<Self> {
         anyhow::ensure!(
-            headless || cfg!(feature = "d3d11"),
-            WINDOWING_REQUIRES_D3D11
+            headless || cfg!(any(feature = "d3d11", feature = "wgpu")),
+            WINDOWING_REQUIRES_RENDERER
         );
         unsafe {
             OleInitialize(None).context("unable to initialize Windows OLE")?;
@@ -1234,7 +1234,7 @@ impl WindowsPlatformInner {
             WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD
             | WM_GPUI_DOCK_MENU_ACTION
             | WM_GPUI_KEYBOARD_LAYOUT_CHANGED => self.handle_gpui_events(msg, wparam, lparam),
-            #[cfg(feature = "d3d11")]
+            #[cfg(all(feature = "d3d11", not(feature = "wgpu")))]
             WM_GPUI_FORCE_UPDATE_WINDOW | WM_GPUI_GPU_DEVICE_LOST => {
                 self.handle_gpui_events(msg, wparam, lparam)
             }
@@ -1257,7 +1257,7 @@ impl WindowsPlatformInner {
             return None;
         }
         match message {
-            #[cfg(feature = "d3d11")]
+            #[cfg(all(feature = "d3d11", not(feature = "wgpu")))]
             WM_GPUI_FORCE_UPDATE_WINDOW => {
                 self.broadcast_recovery_message(message, lparam);
                 Some(0)
@@ -1265,7 +1265,7 @@ impl WindowsPlatformInner {
             WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD => self.run_foreground_task(),
             WM_GPUI_DOCK_MENU_ACTION => self.handle_dock_action_event(lparam.0 as _),
             WM_GPUI_KEYBOARD_LAYOUT_CHANGED => self.handle_keyboard_layout_change(),
-            #[cfg(feature = "d3d11")]
+            #[cfg(all(feature = "d3d11", not(feature = "wgpu")))]
             WM_GPUI_GPU_DEVICE_LOST => self.handle_device_lost(lparam),
             _ => unreachable!(),
         }
@@ -1429,7 +1429,7 @@ impl WindowsPlatformInner {
         Some(1)
     }
 
-    #[cfg(feature = "d3d11")]
+    #[cfg(all(feature = "d3d11", not(feature = "wgpu")))]
     fn handle_device_lost(&self, lparam: LPARAM) -> Option<isize> {
         let graphics = unsafe { (lparam.0 as *const GraphicsSession).as_ref()? };
         // A detached monitor can finish recovery after a new session has started.
@@ -1447,7 +1447,7 @@ impl WindowsPlatformInner {
         Some(0)
     }
 
-    #[cfg(feature = "d3d11")]
+    #[cfg(all(feature = "d3d11", not(feature = "wgpu")))]
     fn broadcast_recovery_message(&self, message: u32, lparam: LPARAM) {
         let Some(windows) = self.raw_window_handles.upgrade() else {
             return;
@@ -1909,9 +1909,9 @@ mod tests {
 
     use super::{encode_restart_arguments, username_and_password};
 
-    #[cfg(not(feature = "d3d11"))]
+    #[cfg(not(any(feature = "d3d11", feature = "wgpu")))]
     #[test]
-    fn test_platform_runs_headless_without_d3d11() -> anyhow::Result<()> {
+    fn test_platform_runs_headless_without_renderer() -> anyhow::Result<()> {
         use std::{cell::RefCell, rc::Rc};
 
         use anyhow::Context as _;
@@ -1920,12 +1920,12 @@ mod tests {
         };
         use windows::Win32::UI::WindowsAndMessaging::PostQuitMessage;
 
-        use super::{WINDOWING_REQUIRES_D3D11, WindowsPlatform};
+        use super::{WINDOWING_REQUIRES_RENDERER, WindowsPlatform};
 
         let error = WindowsPlatform::new(false)
             .err()
-            .context("non-headless construction should fail without d3d11")?;
-        assert_eq!(error.to_string(), WINDOWING_REQUIRES_D3D11);
+            .context("non-headless construction should fail without a renderer")?;
+        assert_eq!(error.to_string(), WINDOWING_REQUIRES_RENDERER);
         let platform = Rc::new(WindowsPlatform::new(true)?);
         let environment = GraphicalEnvironment::detect();
         let outcome = Rc::new(RefCell::new(None));

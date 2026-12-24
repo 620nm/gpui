@@ -30,6 +30,8 @@ text-system = ["font-kit", "gpui_renderer_wgpu"]
 test-support = ["gpui/test-support", "gpui_platform_macos/test-support", "gpui_platform_windows/test-support", "gpui_renderer_wgpu/test-support", "headless-renderer", "text-system"]
 runtime_shaders = ["gpui_platform_macos/runtime_shaders", "gpui_platform_ios/runtime_shaders"]
 wayland = ["gpui_platform_linux/wayland"]
+# Select wgpu for both native and offscreen rendering on Windows.
+windows-wgpu = ["gpui_platform_windows/wgpu"]
 x11 = ["gpui_platform_linux/x11"]
 
 [[bench]]
