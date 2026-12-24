@@ -28,8 +28,8 @@ pub(crate) struct FontRenderingParams {
     grayscale_enhanced_contrast: f32,
     #[cfg(feature = "d3d11")]
     subpixel_enhanced_contrast: f32,
-    #[cfg(feature = "d3d11")]
-    is_bgr: bool,
+    #[cfg(any(feature = "d3d11", feature = "wgpu"))]
+    pub(crate) is_bgr: bool,
 }
 
 #[cfg(feature = "d3d11")]
@@ -62,7 +62,7 @@ pub(crate) fn system_font_rendering_params() -> &'static FontRenderingParams {
             grayscale_enhanced_contrast: params.GetGrayscaleEnhancedContrast(),
             #[cfg(feature = "d3d11")]
             subpixel_enhanced_contrast: params.GetEnhancedContrast(),
-            #[cfg(feature = "d3d11")]
+            #[cfg(any(feature = "d3d11", feature = "wgpu"))]
             is_bgr: params.GetPixelGeometry() == DWRITE_PIXEL_GEOMETRY_BGR,
         }
     })
