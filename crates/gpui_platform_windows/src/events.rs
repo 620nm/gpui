@@ -1,3 +1,5 @@
+mod physical_key;
+
 use std::{cell::Cell, rc::Rc, sync::atomic::Ordering};
 
 use anyhow::Context as _;
@@ -434,7 +436,7 @@ impl WindowsWindowInner {
         let input = handle_key_event(wparam, lparam, &self.state, |keystroke, _| {
             PlatformInput::KeyUp(KeyUpEvent {
                 keystroke,
-                physical_key: None,
+                physical_key: physical_key::from_flags(lparam.hiword()),
             })
         })?;
         let mut func = self.state.callbacks.input.take()?;
@@ -458,7 +460,7 @@ impl WindowsWindowInner {
                     keystroke,
                     is_held: lparam.0 & (0x1 << 30) > 0,
                     prefer_character_input,
-                    physical_key: None,
+                    physical_key: physical_key::from_flags(lparam.hiword()),
                 })
             },
         ) else {
@@ -480,7 +482,7 @@ impl WindowsWindowInner {
         let Some(input) = handle_key_event(wparam, lparam, &self.state, |keystroke, _| {
             PlatformInput::KeyUp(KeyUpEvent {
                 keystroke,
-                physical_key: None,
+                physical_key: physical_key::from_flags(lparam.hiword()),
             })
         }) else {
             return Some(1);
