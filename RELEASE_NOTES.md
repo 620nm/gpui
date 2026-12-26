@@ -57,7 +57,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Added
 
-- gpui: Use `PhysicalKey`, `Window::is_key_pressed` and `Window::pressed_keys` to track layout-independent keys on Wayland, X11 and the web.
+- gpui: Use `PhysicalKey`, `Window::is_key_pressed` and `Window::pressed_keys` to track layout-independent keys on Windows, Wayland, X11 and the web.
 - gpui_platform_linux: X11 delivers touchscreen input to touch listeners and the gesture recognizer on servers supporting XInput 2.2 or later.
 - gpui_platform_linux: Wayland delivers touchscreen input to touch listeners and the gesture recognizer.
 - gpui_platform_linux: Request the Wayland password purpose and hidden-text and sensitive-data hints for secret text fields.
