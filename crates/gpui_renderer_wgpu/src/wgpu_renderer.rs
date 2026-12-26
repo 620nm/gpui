@@ -170,6 +170,22 @@ pub struct WgpuSurfaceConfig {
     pub preferred_present_mode: Option<wgpu::PresentMode>,
 }
 
+/// The adapter probe and the renderer must configure the same color space.
+#[derive(Clone, Copy)]
+pub(crate) struct SurfaceRequest<'a> {
+    config: &'a WgpuSurfaceConfig,
+    color_space: wgpu::SurfaceColorSpace,
+}
+
+impl<'a> From<&'a WgpuSurfaceConfig> for SurfaceRequest<'a> {
+    fn from(config: &'a WgpuSurfaceConfig) -> Self {
+        Self {
+            config,
+            color_space: wgpu::SurfaceColorSpace::Auto,
+        }
+    }
+}
+
 struct WgpuPipelines {
     quads: wgpu::RenderPipeline,
     opaque_quads: wgpu::RenderPipeline,
@@ -415,33 +431,64 @@ impl WgpuRenderer {
     where
         W: HasWindowHandle + HasDisplayHandle + std::fmt::Debug + Send + Sync + Clone + 'static,
     {
-        let window_handle = window
-            .window_handle()
-            .map_err(|e| anyhow::anyhow!("Failed to get window handle: {e}"))?;
+        Self::new_native(
+            &gpu_context,
+            NativeTarget::window(window)?,
+            &|| WgpuContext::instance(Some(Box::new(window.clone()))),
+            (&config).into(),
+            compositor_gpu,
+            None,
+        )
+    }
 
-        let target = wgpu::SurfaceTargetUnsafe::RawHandle {
-            // Fall back to the display handle already provided via InstanceDescriptor::display.
-            raw_display_handle: None,
-            raw_window_handle: window_handle.as_raw(),
+    /// Creates a renderer on the view's existing Metal backing layer.
+    ///
+    /// # Safety
+    /// Call on the main thread with a valid `CAMetalLayer` reserved for this
+    /// renderer. Keep the layer alive until the renderer releases its surface.
+    #[cfg(target_os = "macos")]
+    pub unsafe fn new_from_layer(
+        gpu_context: GpuContext,
+        layer: *mut std::ffi::c_void,
+        config: WgpuSurfaceConfig,
+        use_display_p3: bool,
+    ) -> anyhow::Result<Self> {
+        // SAFETY: The caller retains the layer for the lifetime of the surface.
+        let target = unsafe { NativeTarget::layer(layer)? };
+        let color_space = if use_display_p3 {
+            wgpu::SurfaceColorSpace::DisplayP3
+        } else {
+            wgpu::SurfaceColorSpace::Auto
         };
+        Self::new_native(
+            &gpu_context,
+            target,
+            &|| WgpuContext::instance(None),
+            SurfaceRequest {
+                config: &config,
+                color_space,
+            },
+            None,
+            None,
+        )
+    }
 
-        // Use the existing context's instance if available, otherwise create a new one.
-        // The surface must be created with the same instance that will be used for
-        // adapter selection, otherwise wgpu will panic.
+    #[cfg(not(target_family = "wasm"))]
+    fn new_native(
+        gpu_context: &GpuContext,
+        target: NativeTarget,
+        create_instance: &dyn Fn() -> wgpu::Instance,
+        request: SurfaceRequest<'_>,
+        compositor_gpu: Option<CompositorGpuHint>,
+        previous_atlas: Option<Arc<WgpuAtlas>>,
+    ) -> anyhow::Result<Self> {
+        // A surface and its adapter must belong to the same instance.
         let instance = gpu_context
             .borrow()
             .as_ref()
             .map(|ctx| ctx.instance.clone())
-            .unwrap_or_else(|| WgpuContext::instance(Some(Box::new(window.clone()))));
-
-        // Safety: The caller guarantees that the window handle is valid for the
-        // lifetime of this renderer. In practice, the RawWindow struct is created
-        // from the native window handles and the surface is dropped before the window.
-        let surface = unsafe {
-            instance
-                .create_surface_unsafe(target)
-                .map_err(|e| anyhow::anyhow!("Failed to create surface: {e}"))?
-        };
+            .unwrap_or_else(create_instance);
+        let surface = target.create(&instance)?;
 
         let mut ctx_ref = gpu_context.borrow_mut();
         let surface_configured = ctx_ref.is_none();
@@ -450,21 +497,26 @@ impl WgpuRenderer {
                 context.check_compatible_with_surface(&surface)?;
                 context
             }
-            None => ctx_ref.insert(WgpuContext::new(
+            None => ctx_ref.insert(WgpuContext::new_with_options(
                 instance,
                 &surface,
-                &config,
+                request,
                 compositor_gpu,
+                previous_atlas.is_some(),
             )?),
         };
 
-        let atlas = Arc::new(WgpuAtlas::from_context(context));
-
+        let atlas = if let Some(atlas) = previous_atlas {
+            atlas.handle_device_lost(context);
+            atlas
+        } else {
+            Arc::new(WgpuAtlas::from_context(context))
+        };
         Self::new_internal(
-            Some(Rc::clone(&gpu_context)),
+            Some(Rc::clone(gpu_context)),
             context,
             surface,
-            config,
+            request,
             surface_configured,
             compositor_gpu,
             atlas,
@@ -492,7 +544,7 @@ impl WgpuRenderer {
         config: WgpuSurfaceConfig,
     ) -> anyhow::Result<Self> {
         let atlas = Arc::new(WgpuAtlas::from_context(context));
-        Self::new_internal(None, context, surface, config, false, None, atlas)
+        Self::new_internal(None, context, surface, (&config).into(), false, None, atlas)
     }
 
     /// Returns the surface configuration for `config`, along with the transparent and
@@ -501,12 +553,16 @@ impl WgpuRenderer {
         surface: &wgpu::Surface<'_>,
         adapter: &wgpu::Adapter,
         device: &wgpu::Device,
-        config: &WgpuSurfaceConfig,
+        request: SurfaceRequest<'_>,
     ) -> anyhow::Result<(
         wgpu::SurfaceConfiguration,
         wgpu::CompositeAlphaMode,
         wgpu::CompositeAlphaMode,
     )> {
+        let SurfaceRequest {
+            config,
+            color_space,
+        } = request;
         let surface_caps = surface.get_capabilities(adapter);
         let view_formats_supported = adapter
             .get_downlevel_capabilities()
@@ -575,7 +631,7 @@ impl WgpuRenderer {
         let surface_config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format: formats.texture,
-            color_space: wgpu::SurfaceColorSpace::Auto,
+            color_space,
             width: clamped_width.max(1),
             height: clamped_height.max(1),
             present_mode: config
@@ -594,13 +650,13 @@ impl WgpuRenderer {
         gpu_context: Option<GpuContext>,
         context: &WgpuContext,
         surface: wgpu::Surface<'static>,
-        config: WgpuSurfaceConfig,
+        request: SurfaceRequest<'_>,
         surface_configured: bool,
         compositor_gpu: Option<CompositorGpuHint>,
         atlas: Arc<WgpuAtlas>,
     ) -> anyhow::Result<Self> {
         let (surface_config, transparent_alpha_mode, opaque_alpha_mode) =
-            Self::surface_configuration(&surface, &context.adapter, &context.device, &config)?;
+            Self::surface_configuration(&surface, &context.adapter, &context.device, request)?;
         // Adapter selection configures the surface with this same configuration when it
         // creates the context, so only configure it here when that did not happen.
         if !surface_configured {
@@ -2370,11 +2426,7 @@ impl WgpuRenderer {
         config: WgpuSurfaceConfig,
         instance: &wgpu::Instance,
     ) -> anyhow::Result<()> {
-        let window_handle = window
-            .window_handle()
-            .map_err(|e| anyhow::anyhow!("Failed to get window handle: {e}"))?;
-
-        let surface = create_surface(instance, window_handle.as_raw())?;
+        let surface = NativeTarget::window(window)?.create(instance)?;
 
         let width = (config.size.width.0 as u32).max(1);
         let height = (config.size.height.0 as u32).max(1);
@@ -2432,8 +2484,8 @@ impl WgpuRenderer {
         std::mem::take(&mut self.needs_redraw)
     }
 
-    /// Driver settling time after a lost device. Windows schedules the next
-    /// recovery on vsync instead of blocking its window message loop.
+    /// Driver settling time after a lost device. Windows and macOS schedule
+    /// recovery on a later frame to keep their event loops responsive.
     #[cfg(not(target_family = "wasm"))]
     pub const RECOVERY_DELAY: std::time::Duration = std::time::Duration::from_millis(350);
 
@@ -2449,18 +2501,33 @@ impl WgpuRenderer {
     where
         W: HasWindowHandle + HasDisplayHandle + std::fmt::Debug + Send + Sync + Clone + 'static,
     {
+        self.recover_native(NativeTarget::window(window)?, &|| {
+            WgpuContext::instance(Some(Box::new(window.clone())))
+        })
+    }
+
+    /// Rebuilds the renderer on a Metal backing layer after device loss.
+    /// Schedule this on a frame after [`Self::RECOVERY_DELAY`].
+    ///
+    /// # Safety
+    /// The main-thread and layer lifetime requirements of [`Self::new_from_layer`] apply.
+    #[cfg(target_os = "macos")]
+    pub unsafe fn recover_from_layer(
+        &mut self,
+        layer: *mut std::ffi::c_void,
+    ) -> anyhow::Result<()> {
+        // SAFETY: The caller retains the layer for the lifetime of the surface.
+        let target = unsafe { NativeTarget::layer(layer)? };
+        self.recover_native(target, &|| WgpuContext::instance(None))
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn recover_native(
+        &mut self,
+        target: NativeTarget,
+        create_instance: &dyn Fn() -> wgpu::Instance,
+    ) -> anyhow::Result<()> {
         let gpu_context = self.context.as_ref().expect("recover requires gpu_context");
-
-        // Check if another window already recovered the context
-        let needs_new_context = gpu_context
-            .borrow()
-            .as_ref()
-            .is_none_or(|ctx| ctx.device_lost());
-
-        let window_handle = window
-            .window_handle()
-            .map_err(|e| anyhow::anyhow!("Failed to get window handle: {e}"))?;
-
         let config = WgpuSurfaceConfig {
             size: gpui::Size {
                 width: gpui::DevicePixels(self.surface_config.width as i32),
@@ -2470,52 +2537,31 @@ impl WgpuRenderer {
             preferred_present_mode: Some(self.surface_config.present_mode),
         };
 
-        let surface = if needs_new_context {
-            log::warn!("GPU device lost, recreating context...");
-
-            // Drop old resources to release Arc<Device>/Arc<Queue> and GPU resources
-            self.state = RendererState::Released;
-            *gpu_context.borrow_mut() = None;
-
-            // Wait briefly for the GPU driver to stabilize, then try to
-            // recreate the context without software renderers. If this fails
-            // the caller should request another frame and retry — the real GPU
-            // may need more time to come back (e.g. after suspend/resume).
-            #[cfg(not(target_os = "windows"))]
-            std::thread::sleep(Self::RECOVERY_DELAY);
-
-            let instance = WgpuContext::instance(Some(Box::new(window.clone())));
-            let surface = create_surface(&instance, window_handle.as_raw())?;
-            let new_context = WgpuContext::new_rejecting_software(
-                instance,
-                &surface,
-                &config,
-                self.compositor_gpu,
-            )?;
-            *gpu_context.borrow_mut() = Some(new_context);
-            surface
-        } else {
-            let ctx_ref = gpu_context.borrow();
-            let instance = &ctx_ref.as_ref().unwrap().instance;
-            create_surface(instance, window_handle.as_raw())?
-        };
-
-        let gpu_context = Rc::clone(gpu_context);
-        let ctx_ref = gpu_context.borrow();
-        let context = ctx_ref.as_ref().expect("context should exist");
-
+        // Release this window's resources even when a peer has already
+        // recovered the shared device.
         self.state = RendererState::Released;
-        self.atlas.handle_device_lost(context);
+        if gpu_context
+            .borrow()
+            .as_ref()
+            .is_none_or(WgpuContext::device_lost)
+        {
+            log::warn!("GPU device lost, recreating context...");
+            *gpu_context.borrow_mut() = None;
+            #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+            std::thread::sleep(Self::RECOVERY_DELAY);
+        }
 
         let is_bgr = self.is_bgr;
-        *self = Self::new_internal(
-            Some(gpu_context.clone()),
-            context,
-            surface,
-            config,
-            needs_new_context,
+        *self = Self::new_native(
+            gpu_context,
+            target,
+            create_instance,
+            SurfaceRequest {
+                config: &config,
+                color_space: self.surface_config.color_space,
+            },
             self.compositor_gpu,
-            self.atlas.clone(),
+            Some(self.atlas.clone()),
         )?;
         self.set_subpixel_layout(is_bgr);
 
@@ -3097,18 +3143,34 @@ fn instance_range(range: Range<usize>) -> Range<u32> {
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn create_surface(
-    instance: &wgpu::Instance,
-    raw_window_handle: raw_window_handle::RawWindowHandle,
-) -> anyhow::Result<wgpu::Surface<'static>> {
-    unsafe {
-        instance
-            .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
-                // Fall back to the display handle already provided via InstanceDescriptor::display.
-                raw_display_handle: None,
-                raw_window_handle,
-            })
-            .map_err(|e| anyhow::anyhow!("{e}"))
+struct NativeTarget(wgpu::SurfaceTargetUnsafe);
+
+#[cfg(not(target_family = "wasm"))]
+impl NativeTarget {
+    fn window(window: &impl HasWindowHandle) -> anyhow::Result<Self> {
+        let handle = window
+            .window_handle()
+            .map_err(|e| anyhow::anyhow!("Failed to get window handle: {e}"))?;
+        Ok(Self(wgpu::SurfaceTargetUnsafe::RawHandle {
+            // The instance already holds the display handle.
+            raw_display_handle: None,
+            raw_window_handle: handle.as_raw(),
+        }))
+    }
+
+    /// # Safety
+    /// The caller must keep the CAMetalLayer alive until the surface is released.
+    #[cfg(target_os = "macos")]
+    unsafe fn layer(layer: *mut std::ffi::c_void) -> anyhow::Result<Self> {
+        anyhow::ensure!(!layer.is_null(), "Cannot render to a null CAMetalLayer");
+        Ok(Self(wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(layer)))
+    }
+
+    fn create(self, instance: &wgpu::Instance) -> anyhow::Result<wgpu::Surface<'static>> {
+        // SAFETY: The platform keeps the window or retained Metal layer alive
+        // until the renderer drops the corresponding surface.
+        unsafe { instance.create_surface_unsafe(self.0) }
+            .map_err(|e| anyhow::anyhow!("Failed to create surface: {e}"))
     }
 }
 
@@ -3154,10 +3216,11 @@ mod tests {
     mod custom_surfaces;
 
     use super::*;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    use gpui::PlatformHeadlessRenderer;
     #[cfg(target_os = "linux")]
     use gpui::{
-        AtlasKey, AtlasTile, DevicePixels, ImageId, PlatformHeadlessRenderer, Radians,
-        RenderImageParams, ScaledPixels, Scene,
+        AtlasKey, AtlasTile, DevicePixels, ImageId, Radians, RenderImageParams, ScaledPixels, Scene,
     };
     use gpui::{
         BorderStyle, ColorSpace, ContentMask, Corners, Edges, Hsla, MonochromeSprite, PathCurve,
@@ -3167,7 +3230,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     use std::borrow::Cow;
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn device_size(width: i32, height: i32) -> Size<DevicePixels> {
         Size {
             width: DevicePixels(width),
@@ -3175,7 +3238,7 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn solid_quad(x: f32, y: f32, width: f32, height: f32, color: Hsla) -> Quad {
         let bounds = Bounds {
             origin: Point {
@@ -3204,7 +3267,7 @@ mod tests {
 
     /// Channels are compared with a small tolerance so the assertions hold across
     /// drivers without pinning exact rasterizer output.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn assert_pixel(image: &image::RgbaImage, x: u32, y: u32, expected: [u8; 4]) {
         let actual = image.get_pixel(x, y).0;
         assert!(
@@ -3216,11 +3279,11 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     const RED: [u8; 4] = [255, 0, 0, 255];
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     const BLUE: [u8; 4] = [0, 0, 255, 255];
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     const BLACK: [u8; 4] = [0, 0, 0, 255];
 
     #[cfg(target_os = "linux")]

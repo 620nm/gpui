@@ -11,8 +11,23 @@ mod keyboard;
 mod pasteboard;
 mod quick_look;
 mod system_notifications;
+#[cfg(feature = "wgpu")]
+mod wgpu;
 
-use gpui_platform_apple::metal_renderer as renderer;
+cfg_select! {
+    feature = "wgpu" => {
+        use wgpu as renderer;
+
+        #[cfg(any(test, feature = "headless-renderer"))]
+        pub use gpui_renderer_wgpu::WgpuHeadlessRenderer as MacHeadlessRenderer;
+    }
+    _ => {
+        use gpui_platform_apple::metal_renderer as renderer;
+
+        #[cfg(any(test, feature = "headless-renderer"))]
+        pub use gpui_platform_apple::metal_renderer::MetalHeadlessRenderer as MacHeadlessRenderer;
+    }
+}
 
 /// The CoreText text system, for code that needs one without a [`MacPlatform`], which can only
 /// be created on the main thread.

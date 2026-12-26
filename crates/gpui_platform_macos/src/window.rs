@@ -674,6 +674,8 @@ struct MacWindowState {
     cursor_visible: Arc<AtomicBool>,
     frame_source: FrameSource,
     renderer: renderer::Renderer,
+    #[cfg(feature = "wgpu")]
+    gpu_recovery: Option<gpui::Task<()>>,
     request_frame_callback: Option<Box<dyn FnMut(RequestFrameOptions)>>,
     event_callback: Option<Box<dyn FnMut(PlatformInput) -> gpui::DispatchEventResult>>,
     activate_callback: Option<Box<dyn FnMut(bool)>>,
@@ -919,6 +921,13 @@ impl MacWindowState {
             FrameSource::View(link) => link.stop(),
             FrameSource::DisplayLink(Some(frame_source)) => frame_source.stop(),
             FrameSource::DisplayLink(None) => {}
+        }
+    }
+
+    fn take_frame_options(&mut self) -> RequestFrameOptions {
+        cfg_select! {
+            feature = "wgpu" => self.renderer.take_frame_options(),
+            _ => RequestFrameOptions::default(),
         }
     }
 
@@ -1197,6 +1206,8 @@ impl MacWindow {
                     cursor_visible,
                     frame_source,
                     renderer,
+                    #[cfg(feature = "wgpu")]
+                    gpu_recovery: None,
                     request_frame_callback: None,
                     event_callback: None,
                     activate_callback: None,
@@ -1297,6 +1308,8 @@ impl MacWindow {
 
             let native_view: *mut AnyObject = msg_send![native_view, autorelease];
             let _: () = msg_send![content_view, addSubview: native_view];
+            #[cfg(feature = "wgpu")]
+            update_window_scale_factor(&window.0);
             let _: Bool = msg_send![native_window, makeFirstResponder: native_view];
 
             // Zoom a window opened maximized before anything orders it front. AppKit
@@ -1492,6 +1505,8 @@ impl Drop for MacWindow {
         // the adapter here so the native view, its `CAMetalLayer` and the
         // renderer's command queue are actually released with the window.
         drop(this.accesskit_adapter.take());
+        #[cfg(feature = "wgpu")]
+        drop(this.gpu_recovery.take());
         this.renderer.destroy();
         let window = this.native_window;
         let sheet_parent = this.sheet_parent.take();
@@ -2271,6 +2286,7 @@ impl PlatformWindow for MacWindow {
     }
 
     fn draw(&self, scene: &gpui::Scene) {
+        #[cfg(not(feature = "wgpu"))]
         if let Some(view_link) = &self.2 {
             view_link.did_present();
         }
@@ -2278,7 +2294,26 @@ impl PlatformWindow for MacWindow {
         let native_view_layout = native_views::plan_layout(&this, scene);
         native_views::update_background(&mut this, scene);
         native_views::scene_drawn(&mut this, scene);
+        #[cfg(not(feature = "wgpu"))]
         this.renderer.draw(scene);
+        #[cfg(feature = "wgpu")]
+        let presented = !this.renderer.device_lost() && this.renderer.draw(scene);
+        // Submission or presentation can report device loss during a successful draw.
+        #[cfg(feature = "wgpu")]
+        if this.renderer.device_lost() {
+            if this.gpu_recovery.as_ref().is_none_or(gpui::Task::is_ready) {
+                this.gpu_recovery = Some(this.foreground_executor.spawn(recover_gpu(
+                    Rc::downgrade(&self.0),
+                    this.background_executor.clone(),
+                )));
+            }
+        } else if presented {
+            if let Some(view_link) = &self.2 {
+                view_link.did_present();
+            }
+        } else {
+            self.schedule_frame();
+        }
         drop(this);
         native_views::apply_layout(&self.0, native_view_layout);
     }
@@ -2288,6 +2323,10 @@ impl PlatformWindow for MacWindow {
         id: gpui::NativeViewId,
         view: NonNull<c_void>,
     ) -> Option<Box<dyn std::any::Any>> {
+        if cfg!(feature = "wgpu") {
+            // The wgpu compositor cannot cut openings for underlying NSViews.
+            return None;
+        }
         // SAFETY: The caller guarantees `view` is a live `NSView` with no superview, and
         // platform windows are only used on the main thread.
         unsafe { native_views::attach(&self.0, id, view) }
@@ -2334,7 +2373,10 @@ impl PlatformWindow for MacWindow {
     }
 
     fn gpu_specs(&self) -> Option<gpui::GpuSpecs> {
-        None
+        cfg_select! {
+            feature = "wgpu" => self.0.lock().renderer.gpu_specs(),
+            _ => None,
+        }
     }
 
     fn debug_state(&self) -> serde_json::Value {
@@ -3755,6 +3797,32 @@ extern "C" fn display_layer(this: &AnyObject, _: Sel, _: *mut AnyObject) {
     }
 }
 
+#[cfg(feature = "wgpu")]
+async fn recover_gpu(window: Weak<Mutex<MacWindowState>>, executor: BackgroundExecutor) {
+    loop {
+        executor
+            .timer(gpui_renderer_wgpu::WgpuRenderer::RECOVERY_DELAY)
+            .await;
+        let Some(window) = window.upgrade() else {
+            return;
+        };
+        let mut state = window.lock();
+        if state.closed.load(Ordering::Acquire) {
+            return;
+        }
+        if let Err(error) = state.renderer.recover() {
+            log::warn!("GPU recovery failed, will retry: {error:#}");
+            continue;
+        }
+        // CVDisplayLink already ticks while visible. CADisplayLink can have
+        // paused while we waited for the driver to recover.
+        if let FrameSource::View(frames) = &state.frame_source {
+            frames.wake();
+        }
+        return;
+    }
+}
+
 extern "C" fn step(view: *mut c_void) {
     let view = view as *mut AnyObject;
     let window_state = unsafe { get_window_state(&*view) };
@@ -3769,11 +3837,12 @@ extern "C" fn step(view: *mut c_void) {
             (None, FrameRequestSource::NativeCallback),
             |(at, source)| (Some(at), source),
         );
+        let options = lock.take_frame_options();
         drop(lock);
         callback(RequestFrameOptions {
             signal_at,
             signal_source,
-            ..Default::default()
+            ..options
         });
         window_state.lock().request_frame_callback = Some(callback);
         native_views::check_pointer_after_frame(&window_state);
@@ -3790,12 +3859,13 @@ fn display_link_frame(window_state: &Rc<Mutex<MacWindowState>>) {
     let Some(mut callback) = lock.request_frame_callback.take() else {
         return;
     };
+    let options = lock.take_frame_options();
     drop(lock);
     frames.begin_frame();
     callback(RequestFrameOptions {
         signal_at,
         signal_source: FrameRequestSource::NativeCallback,
-        ..Default::default()
+        ..options
     });
     window_state.lock().request_frame_callback = Some(callback);
     frames.end_frame();

@@ -1,7 +1,7 @@
 use super::*;
 
 /// What a producer was handed for one frame.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Debug, PartialEq)]
 struct SurfaceFrameInfo {
     bounds: Bounds<DevicePixels>,
@@ -9,10 +9,10 @@ struct SurfaceFrameInfo {
     size: Size<DevicePixels>,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 type SurfaceFrames = std::rc::Rc<std::cell::RefCell<Vec<SurfaceFrameInfo>>>;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn create_surface_texture(
     device: &wgpu::Device,
     size: Size<DevicePixels>,
@@ -36,7 +36,7 @@ fn create_surface_texture(
     })
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn clear_view(encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, color: wgpu::Color) {
     encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some("test_surface_clear"),
@@ -56,7 +56,7 @@ fn clear_view(encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, colo
 /// A producer that clears a `size`d texture of `format` to `color`, a
 /// premultiplied clear value (linear for sRGB formats), recording each frame
 /// it is handed into `frames`.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn cleared_surface(
     format: wgpu::TextureFormat,
     color: wgpu::Color,
@@ -81,7 +81,7 @@ fn cleared_surface(
 }
 
 /// Opaque green at linear 0.214, which an sRGB texture stores as byte 128.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const SURFACE_GREEN: wgpu::Color = wgpu::Color {
     r: 0.0,
     g: 0.214_041_14,
@@ -89,7 +89,7 @@ const SURFACE_GREEN: wgpu::Color = wgpu::Color {
     a: 1.0,
 };
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn scaled_bounds(x: f32, width: f32) -> Bounds<ScaledPixels> {
     Bounds {
         origin: Point {
@@ -103,7 +103,7 @@ fn scaled_bounds(x: f32, width: f32) -> Bounds<ScaledPixels> {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn device_bounds(x: i32, y: i32, width: i32, height: i32) -> Bounds<DevicePixels> {
     Bounds {
         origin: Point {
@@ -114,7 +114,7 @@ fn device_bounds(x: i32, y: i32, width: i32, height: i32) -> Bounds<DevicePixels
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn custom_surface(
     x: f32,
     width: f32,
@@ -133,10 +133,15 @@ fn custom_surface(
     }
 }
 
-#[cfg(all(target_os = "linux", feature = "test-support"))]
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    feature = "test-support"
+))]
 #[test]
 fn paths_and_surfaces_respect_rotated_clips() -> anyhow::Result<()> {
-    use gpui::{AppContext, Context, IntoElement, Render, Styled, Window, canvas, point, px, size};
+    use gpui::{
+        AppContext, Context, IntoElement, Radians, Render, Styled, Window, canvas, point, px, size,
+    };
 
     fn with_rotated_clip(
         window: &mut Window,
@@ -304,7 +309,7 @@ fn paths_and_surfaces_respect_rotated_clips() -> anyhow::Result<()> {
 /// A custom surface draws in paint order between two quads, clipped to its
 /// content mask, with an sRGB source re-encoded to its stored bytes, and its
 /// producer renders only the visible part.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn headless_renderer_draws_custom_surface_in_order() -> anyhow::Result<()> {
     let mut renderer = WgpuHeadlessRenderer::new()?;
@@ -345,7 +350,7 @@ fn headless_renderer_draws_custom_surface_in_order() -> anyhow::Result<()> {
 /// A surface's texels are premultiplied: a half-transparent green texel at
 /// half opacity covers a quarter of what is under it, for sRGB and non-sRGB
 /// views and for both of the target's alpha modes.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn headless_renderer_blends_translucent_custom_surfaces() -> anyhow::Result<()> {
     let mut renderer = WgpuHeadlessRenderer::new()?;
@@ -398,7 +403,7 @@ fn headless_renderer_blends_translucent_custom_surfaces() -> anyhow::Result<()> 
 
 /// A producer whose commands fail validation loses only its surface: GPUI's
 /// frames keep drawing without errors, and the producer stops being called.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn headless_renderer_isolates_failing_custom_surface() -> anyhow::Result<()> {
     let mut renderer = WgpuHeadlessRenderer::new()?;
@@ -441,7 +446,7 @@ fn headless_renderer_isolates_failing_custom_surface() -> anyhow::Result<()> {
 
 /// Views GPUI cannot bind, whether it rejects them up front or only bind
 /// group creation does, disable only their own surfaces.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn headless_renderer_isolates_unbindable_custom_surface_views() -> anyhow::Result<()> {
     let mut renderer = WgpuHeadlessRenderer::new()?;
@@ -523,7 +528,7 @@ fn headless_renderer_isolates_unbindable_custom_surface_views() -> anyhow::Resul
 
 /// A producer disabled on one device is called again once the renderer's
 /// device is replaced.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn custom_surface_producer_retries_on_a_new_device() -> anyhow::Result<()> {
     use anyhow::Context as _;
@@ -651,7 +656,7 @@ fn surface_target_clips_to_the_mask_and_viewport() {
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn custom_surface_preserves_pixels_and_filters_only_when_scaled() -> anyhow::Result<()> {
     let mut renderer = WgpuHeadlessRenderer::new()?;
