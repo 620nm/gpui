@@ -49,9 +49,11 @@ fn recovery_requires_a_fresh_scene() -> anyhow::Result<()> {
 
     // An input-triggered presentation can race the display link's first refresh.
     assert!(!renderer.draw(&scene));
+    assert!(renderer.render_to_image(&scene).is_err());
     let refresh = renderer.take_frame_options();
     assert!(refresh.require_presentation);
     assert!(refresh.force_render);
+    assert!(renderer.render_to_image(&scene).is_err());
     let rebuilt = Scene::default();
     assert!(renderer.draw(&rebuilt));
     assert!(!renderer.take_frame_options().require_presentation);
