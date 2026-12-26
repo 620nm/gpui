@@ -1,3 +1,5 @@
+mod physical_key;
+
 use gpui::{
     Capslock, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton,
     MouseDownEvent, MouseExitEvent, MouseMoveEvent, MousePressureEvent, MouseUpEvent,
@@ -147,11 +149,11 @@ pub(crate) unsafe fn platform_input_from_native(
                 keystroke: parse_keystroke(native_event),
                 is_held: native_event.isARepeat(),
                 prefer_character_input: false,
-                physical_key: None,
+                physical_key: physical_key::from_key_code(native_event.keyCode()),
             })),
             NSEventType::KeyUp => Some(PlatformInput::KeyUp(KeyUpEvent {
                 keystroke: parse_keystroke(native_event),
-                physical_key: None,
+                physical_key: physical_key::from_key_code(native_event.keyCode()),
             })),
             NSEventType::LeftMouseDown
             | NSEventType::RightMouseDown
@@ -578,4 +580,61 @@ fn chars_for_modified_key(code: CGKeyCode, modifiers: u32) -> String {
         let _: () = msg_send![keyboard, release];
     }
     String::from_utf16(&buffer[..buffer_size]).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::PhysicalKey;
+    use objc2::{
+        class,
+        rc::{Retained, autoreleasepool},
+    };
+    use objc2_foundation::{NSPoint, ns_string};
+
+    #[test]
+    fn keypad_enter_keeps_its_position_across_press_repeat_and_release() {
+        autoreleasepool(|_| {
+            // The two Enter keys share a logical keystroke.
+            for is_repeat in [false, true] {
+                let PlatformInput::KeyDown(down) = keypad_enter(NSEventType::KeyDown, is_repeat)
+                else {
+                    panic!("expected a key press");
+                };
+                assert_eq!(down.physical_key, Some(PhysicalKey::NumpadEnter));
+                assert_eq!(down.is_held, is_repeat);
+                assert_eq!(down.keystroke.key, "enter");
+                assert_eq!(down.keystroke.key_char.as_deref(), Some("\n"));
+            }
+            let PlatformInput::KeyUp(up) = keypad_enter(NSEventType::KeyUp, false) else {
+                panic!("expected a key release");
+            };
+            assert_eq!(up.physical_key, Some(PhysicalKey::NumpadEnter));
+            assert_eq!(up.keystroke.key, "enter");
+        });
+    }
+
+    fn keypad_enter(event_type: NSEventType, is_repeat: bool) -> PlatformInput {
+        let characters = ns_string!("\u{3}");
+        // SAFETY: Both event types accept this factory's key arguments and nil context.
+        let event: Option<Retained<NSEvent>> = unsafe {
+            msg_send![
+                class!(NSEvent),
+                keyEventWithType: event_type,
+                location: NSPoint::ZERO,
+                modifierFlags: NSEventModifierFlags::NumericPad,
+                timestamp: 0.0f64,
+                windowNumber: 0isize,
+                context: std::ptr::null_mut::<AnyObject>(),
+                characters: characters,
+                charactersIgnoringModifiers: characters,
+                isARepeat: is_repeat,
+                keyCode: 0x4cu16,
+            ]
+        };
+        let event = event.expect("keypad event");
+        // SAFETY: The retained NSEvent outlives the conversion.
+        unsafe { platform_input_from_native(Retained::as_ptr(&event).cast_mut().cast(), None) }
+            .expect("key input")
+    }
 }
