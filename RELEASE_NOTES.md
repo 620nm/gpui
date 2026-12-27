@@ -90,7 +90,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Fixed
 
-- gpui_platform_macos: Skip pending focus notifications after a window closes.
+- gpui_platform_macos: Skip pending focus notifications after AppKit closes a window or the app removes it.
 - gpui: Keep rounded clips on paths and window-space surfaces inside translated and uniformly scaled elements.
 - gpui_platform_web: Link the focused browser input to the accessibility tree containing its active descendant.
 - gpui_platform_web: Refresh IME text and selection when focus moves between fields with identical input settings.
