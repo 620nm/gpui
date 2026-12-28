@@ -117,7 +117,7 @@ pub fn current_headless_renderer() -> anyhow::Result<Option<Box<dyn gpui::Platfo
 {
     cfg_select! {
         target_os = "macos" => Ok(Some(Box::new(
-            gpui_platform_macos::metal_renderer::MetalHeadlessRenderer::new()?,
+            gpui_platform_macos::MacHeadlessRenderer::new()?,
         ))),
         target_os = "linux" => Ok(Some(Box::new(gpui_renderer_wgpu::WgpuHeadlessRenderer::new()?))),
         target_os = "windows" => Ok(Some(Box::new(

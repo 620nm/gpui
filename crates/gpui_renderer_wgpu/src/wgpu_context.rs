@@ -1,5 +1,5 @@
 #[cfg(not(target_family = "wasm"))]
-use crate::{WgpuRenderer, WgpuSurfaceConfig};
+use crate::{WgpuRenderer, WgpuSurfaceConfig, wgpu_renderer::SurfaceRequest};
 #[cfg(not(target_family = "wasm"))]
 use anyhow::Context as _;
 #[cfg(not(target_family = "wasm"))]
@@ -136,7 +136,7 @@ impl WgpuContext {
         config: &WgpuSurfaceConfig,
         compositor_gpu: Option<CompositorGpuHint>,
     ) -> anyhow::Result<Self> {
-        Self::new_with_options(instance, surface, config, compositor_gpu, false)
+        Self::new_with_options(instance, surface, config.into(), compositor_gpu, false)
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -146,14 +146,14 @@ impl WgpuContext {
         config: &WgpuSurfaceConfig,
         compositor_gpu: Option<CompositorGpuHint>,
     ) -> anyhow::Result<Self> {
-        Self::new_with_options(instance, surface, config, compositor_gpu, true)
+        Self::new_with_options(instance, surface, config.into(), compositor_gpu, true)
     }
 
     #[cfg(not(target_family = "wasm"))]
-    fn new_with_options(
+    pub(crate) fn new_with_options(
         instance: wgpu::Instance,
         surface: &wgpu::Surface<'_>,
-        config: &WgpuSurfaceConfig,
+        config: SurfaceRequest<'_>,
         compositor_gpu: Option<CompositorGpuHint>,
         reject_software: bool,
     ) -> anyhow::Result<Self> {
@@ -483,6 +483,7 @@ impl WgpuContext {
     pub fn instance(display: Option<Box<dyn wgpu::wgt::WgpuHasDisplayHandle>>) -> wgpu::Instance {
         wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: cfg_select! {
+                target_os = "macos" => wgpu::Backends::METAL,
                 target_os = "windows" => wgpu::Backends::VULKAN | wgpu::Backends::DX12 | wgpu::Backends::GL,
                 _ => wgpu::Backends::VULKAN | wgpu::Backends::GL,
             },
@@ -518,7 +519,7 @@ impl WgpuContext {
         instance: &wgpu::Instance,
         device_id_filter: Option<u32>,
         surface: &wgpu::Surface<'_>,
-        config: &WgpuSurfaceConfig,
+        config: SurfaceRequest<'_>,
         compositor_gpu: Option<&CompositorGpuHint>,
         reject_software: bool,
     ) -> anyhow::Result<(
@@ -657,7 +658,7 @@ impl WgpuContext {
     async fn try_adapter_with_surface(
         adapter: &wgpu::Adapter,
         surface: &wgpu::Surface<'_>,
-        config: &WgpuSurfaceConfig,
+        config: SurfaceRequest<'_>,
     ) -> anyhow::Result<(wgpu::Device, wgpu::Queue, bool, TextureFormat)> {
         let caps = surface.get_capabilities(adapter);
         if caps.formats.is_empty() {
