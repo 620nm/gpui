@@ -718,6 +718,8 @@ struct MacWindowState {
     select_previous_tab_callback: Option<Box<dyn FnMut()>>,
     toggle_tab_bar_callback: Option<Box<dyn FnMut()>>,
     activated_least_once: bool,
+    // GPUI can drop its window before AppKit processes the deferred close.
+    owner_dropped: bool,
     closed: Arc<AtomicBool>,
     accesskit_adapter: Option<accesskit_macos::SubclassingAdapter>,
     // The parent window if this window is a sheet (Dialog kind)
@@ -726,6 +728,10 @@ struct MacWindowState {
 }
 
 impl MacWindowState {
+    fn can_deliver_activation(&self) -> bool {
+        !self.owner_dropped && !self.closed.load(Ordering::Acquire)
+    }
+
     fn move_traffic_light(&mut self) {
         if !self.native_titlebar_visible {
             self.update_native_titlebar_visibility();
@@ -1247,6 +1253,7 @@ impl MacWindow {
                     select_previous_tab_callback: None,
                     toggle_tab_bar_callback: None,
                     activated_least_once: false,
+                    owner_dropped: false,
                     closed: Arc::new(AtomicBool::new(false)),
                     accesskit_adapter: None,
                     sheet_parent: None,
@@ -1496,6 +1503,7 @@ impl MacWindow {
 impl Drop for MacWindow {
     fn drop(&mut self) {
         let mut this = self.0.lock();
+        this.owner_dropped = true;
         // `accesskit_macos::SubclassingAdapter::for_window` strong-retains the
         // window's content view, and that content view keeps the `GPUIView` it
         // hosts alive. Together with the `Rc<Mutex<MacWindowState>>` parked in
@@ -1518,8 +1526,8 @@ impl Drop for MacWindow {
             let _: () = msg_send![this.native_window, setDelegate: ptr::null_mut::<AnyObject>()];
         }
         this.input_handler.take();
-        // A delivery task queued by `report_visibility` may still run after the
-        // GPUI window is gone; without a callback it has nothing to notify.
+        // Queued notifications can outlive the GPUI window.
+        this.activate_callback.take();
         this.visibility_callback.take();
         this.foreground_executor
             .spawn(async move {
@@ -3669,8 +3677,7 @@ extern "C" fn window_did_change_key_status(this: &AnyObject, selector: Sel, _: *
     executor
         .spawn(async move {
             let mut lock = window_state.as_ref().lock();
-            // Closing a key window can enqueue a resign event after the close callback.
-            if lock.closed.load(Ordering::Acquire) {
+            if !lock.can_deliver_activation() {
                 return;
             }
             if is_active {
@@ -3680,7 +3687,11 @@ extern "C" fn window_did_change_key_status(this: &AnyObject, selector: Sel, _: *
             if let Some(mut callback) = lock.activate_callback.take() {
                 drop(lock);
                 callback(is_active);
-                window_state.lock().activate_callback = Some(callback);
+                // An observer may remove the window or replace the callback.
+                let mut lock = window_state.lock();
+                if lock.can_deliver_activation() && lock.activate_callback.is_none() {
+                    lock.activate_callback = Some(callback);
+                }
             };
         })
         .detach();
