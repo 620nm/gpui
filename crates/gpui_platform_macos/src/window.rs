@@ -3669,6 +3669,10 @@ extern "C" fn window_did_change_key_status(this: &AnyObject, selector: Sel, _: *
     executor
         .spawn(async move {
             let mut lock = window_state.as_ref().lock();
+            // Closing a key window can enqueue a resign event after the close callback.
+            if lock.closed.load(Ordering::Acquire) {
+                return;
+            }
             if is_active {
                 lock.move_traffic_light();
             }
