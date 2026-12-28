@@ -14,6 +14,8 @@ pub(super) struct Renderer {
     gpu: WgpuRenderer,
     layer: Retained<CAMetalLayer>,
     retry: Option<Retry>,
+    #[cfg(any(test, feature = "test-support"))]
+    capture_needs_redraw: bool,
 }
 
 enum Retry {
@@ -52,6 +54,8 @@ pub(super) fn new_renderer(
         gpu,
         layer,
         retry: None,
+        #[cfg(any(test, feature = "test-support"))]
+        capture_needs_redraw: false,
     })
 }
 
@@ -98,6 +102,10 @@ impl Renderer {
         // recovery runs on the window's foreground executor.
         unsafe { self.gpu.recover_from_layer(layer.cast())? };
         self.retry = Some(Retry::Redraw);
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            self.capture_needs_redraw = true;
+        }
         Ok(())
     }
 
@@ -122,11 +130,18 @@ impl Renderer {
         } else {
             (!presented).then_some(Retry::Present)
         };
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            self.capture_needs_redraw = matches!(self.retry, Some(Retry::Redraw))
+                || (self.capture_needs_redraw && !presented);
+        }
         presented
     }
 
     #[cfg(any(test, feature = "test-support"))]
     pub(super) fn render_to_image(&mut self, scene: &Scene) -> Result<image::RgbaImage> {
+        // Requesting a fresh frame does not replace the window's last scene.
+        anyhow::ensure!(!self.capture_needs_redraw, "waiting for a fresh scene");
         self.gpu.render_to_image(scene)
     }
 
