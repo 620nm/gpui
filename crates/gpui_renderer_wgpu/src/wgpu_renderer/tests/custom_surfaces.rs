@@ -215,7 +215,7 @@ fn headless_renderer_blends_translucent_custom_surfaces() -> anyhow::Result<()> 
 
             let image = renderer.render_scene_to_image(&scene, device_size(64, 32))?;
             assert_pixel(&image, 8, 16, RED);
-            let actual = image.get_pixel(32, 16).0;
+            let actual = rgba_pixel(&image, 32, 16);
             assert!(
                 actual
                     .iter()
