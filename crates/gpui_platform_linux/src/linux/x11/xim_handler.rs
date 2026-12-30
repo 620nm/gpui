@@ -7,7 +7,7 @@ use xim::{
     Feedback, InputStyle, PreeditDrawStatus,
 };
 
-pub enum XimCallbackEvent {
+pub(crate) enum XimCallbackEvent {
     XimXEvent(x11rb::protocol::Event),
     /// The composed text, with the range to select within it in UTF-16 code units.
     XimPreeditEvent(xproto::Window, String, Option<Range<usize>>),
@@ -15,17 +15,17 @@ pub enum XimCallbackEvent {
     XimPreeditDoneEvent(xproto::Window),
 }
 
-pub struct XimHandler {
-    pub im_id: u16,
-    pub ic_id: u16,
-    pub connected: bool,
-    pub window: xproto::Window,
-    pub last_callback_event: Option<XimCallbackEvent>,
+pub(crate) struct XimHandler {
+    pub(super) im_id: u16,
+    pub(super) ic_id: u16,
+    pub(super) connected: bool,
+    pub(super) window: xproto::Window,
+    pub(super) last_callback_event: Option<XimCallbackEvent>,
     preedit: Preedit,
 }
 
 impl XimHandler {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             im_id: Default::default(),
             ic_id: Default::default(),
@@ -37,7 +37,7 @@ impl XimHandler {
     }
 
     /// Forgets the composed text, for when the input context is reset.
-    pub fn reset_preedit(&mut self) {
+    pub(super) fn reset_preedit(&mut self) {
         self.preedit = Preedit::default();
     }
 
