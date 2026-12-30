@@ -16,13 +16,14 @@ fn main() {
 #[cfg(target_os = "macos")]
 fn recovery_requires_a_fresh_scene() -> anyhow::Result<()> {
     use gpui::{DevicePixels, Scene, size};
-    use std::sync::Arc;
+    use std::rc::Rc;
 
     let context = wgpu::Context::default();
     let mut renderer = wgpu::new_renderer(context.clone(), false, false)?;
     let layer = renderer.layer_ptr();
-    let atlas = Arc::clone(renderer.sprite_atlas());
+    let atlas = Rc::clone(renderer.sprite_atlas());
     let scene = Scene::default();
+    let background = gpui::WindowBackgroundAppearance::Transparent;
     renderer.update_drawable_size(size(DevicePixels(96), DevicePixels(64)));
     renderer.update_transparency(true);
     renderer.set_presents_with_transaction(true);
@@ -45,7 +46,7 @@ fn recovery_requires_a_fresh_scene() -> anyhow::Result<()> {
     assert!(!renderer.device_lost());
     assert_eq!(renderer.layer_ptr(), layer);
     assert!(!renderer.layer().expect("backing layer").isOpaque());
-    assert!(Arc::ptr_eq(renderer.sprite_atlas(), &atlas));
+    assert!(Rc::ptr_eq(renderer.sprite_atlas(), &atlas));
 
     // An input-triggered presentation can race the display link's first refresh.
     assert!(!renderer.draw(&scene));
@@ -55,6 +56,9 @@ fn recovery_requires_a_fresh_scene() -> anyhow::Result<()> {
     let rebuilt = Scene::default();
     assert!(renderer.draw(&rebuilt));
     assert!(!renderer.take_frame_options().require_presentation);
-    assert_eq!(renderer.render_to_image(&rebuilt)?.dimensions(), (43, 27));
+    assert_eq!(
+        renderer.render_to_image(&rebuilt, background)?.size(),
+        size(DevicePixels(43), DevicePixels(27))
+    );
     Ok(())
 }
