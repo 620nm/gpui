@@ -1,15 +1,18 @@
 use std::{
     ffi::c_void,
     ptr::NonNull,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering::SeqCst},
+    },
     thread::{ThreadId, current},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::Context;
 use gpui_util::ResultExt;
 use windows::Win32::{
-    Foundation::{FILETIME, LPARAM, WPARAM},
+    Foundation::{FILETIME, HWND, LPARAM, WPARAM},
     Media::{timeBeginPeriod, timeEndPeriod},
     System::Threading::{
         CloseThreadpoolTimer, CreateThreadpoolTimer, GetCurrentThread, PTP_CALLBACK_INSTANCE,
@@ -20,34 +23,133 @@ use windows::Win32::{
     UI::WindowsAndMessaging::PostMessageW,
 };
 
-use crate::{HWND, SafeHwnd, WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD};
+use crate::messages::WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD;
+use crate::wrapper::SafeHwnd;
 use gpui::{
-    PlatformDispatcher, Priority, PriorityQueueSender, RunnableVariant, TimerResolutionGuard,
+    Coalesced, ForegroundExecutor, ForegroundSession, PlatformDispatcher, Priority,
+    RunnableVariant, ThreadPriority, WakeStatus, scheduler::ParkGuard,
 };
 
-pub(crate) struct WindowsDispatcher {
-    pub(crate) wake_posted: AtomicBool,
-    main_sender: PriorityQueueSender<RunnableVariant>,
+/// UI-thread consumer of the dispatcher's foreground tasks.
+pub(crate) struct ForegroundQueue {
+    session: ForegroundSession<Coalesced>,
+    executor: ForegroundExecutor,
+    dispatcher: Arc<WindowsDispatcher>,
+}
+
+impl ForegroundQueue {
+    pub(crate) fn new(hwnd: HWND, validation_number: usize) -> Self {
+        let dispatcher = Arc::new(WindowsDispatcher {
+            main_thread_id: current().id(),
+            platform_window_handle: hwnd.into(),
+            validation_number,
+            wake_lost: AtomicBool::new(false),
+        });
+        let session = ForegroundSession::with_wake(dispatcher.clone(), {
+            let dispatcher = dispatcher.clone();
+            move || dispatcher.wake()
+        });
+        let executor = session.executor();
+        Self {
+            session,
+            executor,
+            dispatcher,
+        }
+    }
+
+    /// Handles a wake that couldn't be posted, if there is one. The session
+    /// stays pending after its wake, so nothing else would give it a turn.
+    pub(crate) fn recover_lost_wake(&self, budget: Duration, pump_events: impl FnOnce()) {
+        if self.dispatcher.wake_lost.swap(false, SeqCst) {
+            self.handle_wake(budget, pump_events);
+        }
+    }
+
+    /// Cancels every foreground task and drops its future.
+    pub(crate) fn close(&self) {
+        self.session.close();
+    }
+
+    pub(crate) fn executor(&self) -> &ForegroundExecutor {
+        &self.executor
+    }
+
+    /// Handle one posted wake. Pump native events before reposting so another
+    /// wake cannot take priority over the paint and input messages we yielded to.
+    pub(crate) fn handle_wake(&self, budget: Duration, pump_events: impl FnOnce()) {
+        self.handle_wake_with_idle_hook(budget, pump_events, || {});
+    }
+
+    pub(crate) fn handle_wake_with_idle_hook(
+        &self,
+        budget: Duration,
+        pump_events: impl FnOnce(),
+        after_empty_pop: impl FnOnce(),
+    ) {
+        let start = Instant::now();
+        let mut after_empty_pop = Some(after_empty_pop);
+        while start.elapsed() < budget {
+            if !self.run_next_turn(&mut after_empty_pop) {
+                return;
+            }
+        }
+
+        log::debug!("foreground task timeout reached");
+        pump_events();
+        self.session.rearm_or_wake();
+    }
+
+    fn run_next_turn(&self, after_empty_pop: &mut Option<impl FnOnce()>) -> bool {
+        if self.session.turn() {
+            return true;
+        }
+
+        if let Some(enqueue) = after_empty_pop.take() {
+            enqueue();
+        }
+
+        match self.session.rearm_wake() {
+            WakeStatus::Rearmed => false,
+            WakeStatus::MoreWork => self.session.turn(),
+        }
+    }
+
+    /// The size/move timer does not consume the posted wake or own its flag.
+    pub(crate) fn drain_during_resize(&self) {
+        while self.session.turn() {}
+    }
+}
+
+struct WindowsDispatcher {
     main_thread_id: ThreadId,
-    pub(crate) platform_window_handle: SafeHwnd,
+    platform_window_handle: SafeHwnd,
     validation_number: usize,
+    /// Set when a wake couldn't be posted, for the UI thread to find before
+    /// it next waits for a message.
+    wake_lost: AtomicBool,
 }
 
 impl WindowsDispatcher {
-    pub(crate) fn new(
-        main_sender: PriorityQueueSender<RunnableVariant>,
-        platform_window_handle: HWND,
-        validation_number: usize,
-    ) -> Self {
-        let main_thread_id = current().id();
-        let platform_window_handle = platform_window_handle.into();
+    fn wake(&self) {
+        if self.post_wake().is_ok() {
+            return;
+        }
+        // The UI thread's message queue is most likely full. Post again after
+        // setting the flag: if the queue is still full then, the UI thread has
+        // messages left to take and sees the flag before it waits.
+        self.wake_lost.store(true, SeqCst);
+        self.post_wake().log_err();
+    }
 
-        WindowsDispatcher {
-            main_sender,
-            main_thread_id,
-            platform_window_handle,
-            validation_number,
-            wake_posted: AtomicBool::new(false),
+    fn post_wake(&self) -> windows::core::Result<()> {
+        // SAFETY: The wake carries only scalar values, with no borrowed payload.
+        unsafe {
+            PostMessageW(
+                Some(self.platform_window_handle.as_raw()),
+                WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD,
+                WPARAM(self.validation_number),
+                LPARAM(0),
+            )
         }
     }
 
@@ -89,9 +191,9 @@ impl WindowsDispatcher {
     }
 
     #[inline(always)]
-    pub(crate) fn execute_runnable(runnable: RunnableVariant) {
-        let location = runnable.metadata().location;
-        let spawned = runnable.metadata().spawned;
+    fn execute_runnable(runnable: RunnableVariant) {
+        let location = runnable.metadata().location();
+        let spawned = runnable.metadata().spawned();
         gpui::profiler::update_running_task(spawned, location);
         runnable.run();
         gpui::profiler::save_task_timing();
@@ -105,9 +207,8 @@ impl PlatformDispatcher for WindowsDispatcher {
 
     fn dispatch(&self, runnable: RunnableVariant, priority: Priority) {
         let priority = match priority {
-            Priority::RealtimeAudio => {
-                panic!("RealtimeAudio priority should use spawn_realtime, not dispatch")
-            }
+            #[allow(deprecated)]
+            Priority::RealtimeAudio => unreachable!("realtime work uses a dedicated thread"),
             Priority::High => TP_CALLBACK_PRIORITY_HIGH,
             Priority::Medium => TP_CALLBACK_PRIORITY_NORMAL,
             Priority::Low => TP_CALLBACK_PRIORITY_LOW,
@@ -115,60 +216,51 @@ impl PlatformDispatcher for WindowsDispatcher {
         self.dispatch_on_threadpool(priority, runnable);
     }
 
-    fn dispatch_on_main_thread(&self, runnable: RunnableVariant, priority: Priority) {
-        match self.main_sender.send(priority, runnable) {
-            Ok(_) => {
-                if !self.wake_posted.swap(true, Ordering::AcqRel) {
-                    unsafe {
-                        PostMessageW(
-                            Some(self.platform_window_handle.as_raw()),
-                            WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD,
-                            WPARAM(self.validation_number),
-                            LPARAM(0),
-                        )
-                        .log_err();
-                    }
-                }
-            }
-            Err(runnable) => {
-                // NOTE: Runnable may wrap a Future that is !Send.
-                //
-                // This is usually safe because we only poll it on the main thread.
-                // However if the send fails, we know that:
-                // 1. main_receiver has been dropped (which implies the app is shutting down)
-                // 2. we are on a background thread.
-                // It is not safe to drop something !Send on the wrong thread, and
-                // the app will exit soon anyway, so we must forget the runnable.
-                std::mem::forget(runnable);
-            }
-        }
-    }
-
     fn dispatch_after(&self, duration: Duration, runnable: RunnableVariant) {
         self.dispatch_on_threadpool_after(runnable, duration);
     }
 
-    fn spawn_realtime(&self, f: Box<dyn FnOnce() + Send>) {
-        std::thread::spawn(move || {
-            // SAFETY: always safe to call
-            let thread_handle = unsafe { GetCurrentThread() };
-
-            // SAFETY: thread_handle is a valid handle to the current thread
-            unsafe { SetThreadPriority(thread_handle, THREAD_PRIORITY_TIME_CRITICAL) }
-                .context("thread priority")
-                .log_err();
-
-            f();
-        });
+    fn spawn_dedicated_thread(
+        &self,
+        name: String,
+        priority: ThreadPriority,
+        body: Box<dyn FnOnce() + Send>,
+    ) -> anyhow::Result<()> {
+        std::thread::Builder::new().name(name).spawn(move || {
+            match priority {
+                ThreadPriority::Normal
+                | ThreadPriority::UserInteractive
+                | ThreadPriority::Utility => {}
+                ThreadPriority::High => {
+                    // SAFETY: The pseudo-handle refers to the calling thread.
+                    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) }
+                        .context("thread priority")
+                        .log_err();
+                }
+            }
+            body();
+        })?;
+        Ok(())
     }
 
-    fn increase_timer_resolution(&self) -> TimerResolutionGuard {
+    fn increase_timer_resolution(&self) -> Option<ParkGuard> {
+        struct WindowsTimerResolution;
+
+        impl Drop for WindowsTimerResolution {
+            fn drop(&mut self) {
+                // SAFETY: Paired with the `timeBeginPeriod(1)` call that created `Self`.
+                unsafe {
+                    timeEndPeriod(1);
+                }
+            }
+        }
+
+        // SAFETY: `timeBeginPeriod(1)` is paired with `timeEndPeriod(1)` in
+        // `WindowsTimerResolution::drop`.
         unsafe {
             timeBeginPeriod(1);
         }
-        gpui_util::defer(Box::new(|| unsafe {
-            timeEndPeriod(1);
-        }))
+        Some(ParkGuard::new(WindowsTimerResolution))
     }
 }
 
