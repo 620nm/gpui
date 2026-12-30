@@ -18,12 +18,10 @@ use gpui::{
     PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
     PromptLevel, RequestFrameOptions, Scene, Size, TextInputConfiguration, TextInputStateChange,
     TouchEvent, TouchId, TouchPhase, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowControlArea, WindowInsets, WindowParams, WindowVisibility, px, size,
+    WindowInsets, WindowParams, WindowVisibility, px, size,
 };
-use gpui_platform_apple::{
-    main_thread_marker,
-    metal_renderer::{Context as MetalContext, MetalRenderer},
-};
+use gpui_platform_apple::main_thread_marker;
+use gpui_renderer_metal::{Context as MetalContext, MetalRenderer};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, ProtocolObject};
 use objc2::{
@@ -52,7 +50,6 @@ use std::{
     ffi::c_void,
     ptr::NonNull,
     rc::{Rc, Weak},
-    sync::Arc,
 };
 
 const KEYBOARD_DISMISS_DISTANCE: Pixels = px(24.);
@@ -201,11 +198,12 @@ define_class!(
     }
 
     unsafe impl UIGestureRecognizerDelegate for MetalView {
-        // Only the back-gesture recognizer uses this view as its delegate.
+        // UIKit asks the view about every recognizer attached to it. `should_begin_gesture`
+        // decides the answer for each one.
         #[unsafe(method(gestureRecognizerShouldBegin:))]
         fn gesture_recognizer_should_begin(&self, recognizer: &UIGestureRecognizer) -> bool {
             self.ivars()
-                .with_window(|window| window.begin_back_gesture(recognizer))
+                .with_window(|window| window.should_begin_gesture(recognizer))
                 .unwrap_or(false)
         }
     }
@@ -238,6 +236,7 @@ impl std::ops::Deref for IosWindow {
 }
 
 pub(crate) struct IosWindowState {
+    handle: AnyWindowHandle,
     platform: Weak<IosPlatformState>,
     keyboard_observers:
         RefCell<Vec<Retained<objc2::runtime::ProtocolObject<dyn NSObjectProtocol>>>>,
@@ -274,7 +273,6 @@ pub(crate) struct IosWindowState {
     /// Callback for should close
     should_close_callback: CallbackSlot<Box<dyn FnMut() -> bool>>,
     /// Callback for hit test
-    hit_test_callback: CallbackSlot<Box<dyn FnMut() -> Option<WindowControlArea>>>,
     /// Callback for close
     close_callback: CallbackSlot<Box<dyn FnOnce()>>,
     /// Callback for appearance changes
@@ -283,6 +281,9 @@ pub(crate) struct IosWindowState {
     keyboard_dismiss_touch: Cell<Option<KeyboardDismissTouch>>,
     /// Where the back gesture an element claimed started, while it runs.
     back_gesture_start: Cell<Option<Point<Pixels>>>,
+    /// The window's back-gesture recognizer. The view answers for every recognizer attached
+    /// to it, so this identifies the one whose begin depends on an element's claim.
+    back_recognizer: Retained<UIScreenEdgePanGestureRecognizer>,
     keyboard_height: Cell<f32>,
     /// Current mouse position (from touch)
     mouse_position: Cell<Point<Pixels>>,
@@ -293,8 +294,8 @@ pub(crate) struct IosWindowState {
 
 impl IosWindow {
     #[allow(deprecated)] // Window construction can precede scene connection.
-    pub fn new(
-        _handle: AnyWindowHandle,
+    pub(super) fn new(
+        handle: AnyWindowHandle,
         _params: WindowParams,
         platform: &Rc<IosPlatformState>,
     ) -> anyhow::Result<Self> {
@@ -416,6 +417,7 @@ impl IosWindow {
         view.addSubview(&text_input_view);
 
         let state = IosWindowState {
+            handle,
             platform: Rc::downgrade(platform),
             keyboard_observers: RefCell::default(),
             display_id: Cell::new(IosDisplay::from_screen(window.screen()).id()),
@@ -437,12 +439,12 @@ impl IosWindow {
             resize_callback: CallbackSlot::default(),
             moved_callback: CallbackSlot::default(),
             should_close_callback: CallbackSlot::default(),
-            hit_test_callback: CallbackSlot::default(),
             close_callback: CallbackSlot::default(),
             appearance_changed_callback: CallbackSlot::default(),
             insets_changed_callback: CallbackSlot::default(),
             keyboard_dismiss_touch: Cell::new(None),
             back_gesture_start: Cell::new(None),
+            back_recognizer,
             keyboard_height: Cell::new(0.),
             mouse_position: Cell::new(Point::default()),
             modifiers: Cell::new(Modifiers::default()),
@@ -475,6 +477,14 @@ impl IosWindowState {
         self.handle_layout_change();
     }
 
+    pub(super) fn handle(&self) -> AnyWindowHandle {
+        self.handle
+    }
+
+    pub(super) fn is_key_window(&self) -> bool {
+        self.window.isKeyWindow()
+    }
+
     fn register_keyboard_observers(self: &Rc<Self>) {
         unsafe {
             let notification_center = NSNotificationCenter::defaultCenter();
@@ -494,7 +504,7 @@ impl IosWindowState {
                     };
                     let frame = frame_value.CGRectValue();
                     if let Some(window) = window.upgrade() {
-                        window.set_keyboard_height(frame.size.height as f32);
+                        window.set_keyboard_height(window.keyboard_inset(frame));
                     }
                 });
 
@@ -524,9 +534,9 @@ impl IosWindowState {
     }
 
     /// Delivers a UIKit touch through GPUI's platform-neutral touch API.
-    pub fn handle_touch(&self, touch: &UITouch, _event: Option<&UIEvent>) {
-        // GPUI timestamps delivery itself. Replaying UIKit's historical coalesced
-        // samples here would make them appear simultaneous and distort fling velocity.
+    fn handle_touch(&self, touch: &UITouch, _event: Option<&UIEvent>) {
+        // Only the newest sample is delivered; UIKit's coalesced samples are
+        // not replayed.
         let id = touch_id(touch);
         self.handle_touch_sample(touch, id);
     }
@@ -541,6 +551,7 @@ impl IosWindowState {
             position,
             predicted_position: None,
             force: touch_force(touch),
+            timestamp: touch_sampled_at(touch),
         };
         self.handle_keyboard_dismiss_touch(&event);
         self.input_callback
@@ -556,6 +567,17 @@ impl IosWindowState {
         self.modifiers.set(event.modifiers);
         self.input_callback
             .with(|callback| callback(PlatformInput::Scroll(event)));
+    }
+
+    /// Whether UIKit may begin `recognizer` on the view. Only the window's back-gesture
+    /// recognizer waits for an element to claim it; every other recognizer attached to the
+    /// view gets UIView's default answer, which is to begin.
+    fn should_begin_gesture(&self, recognizer: &UIGestureRecognizer) -> bool {
+        let back: &UIGestureRecognizer = &self.back_recognizer;
+        if !std::ptr::eq(back, recognizer) {
+            return true;
+        }
+        self.begin_back_gesture(recognizer)
     }
 
     /// Offers a starting back gesture to GPUI, returning whether an element
@@ -700,6 +722,21 @@ impl IosWindowState {
         self.appearance_changed_callback.with(|callback| callback());
     }
 
+    /// How far a keyboard at `screen_frame`, in screen coordinates, reaches up from the
+    /// bottom of the view.
+    fn keyboard_inset(&self, screen_frame: CGRect) -> f32 {
+        // Without a source window, UIKit converts from screen coordinates.
+        let window_frame = self.window.convertRect_fromWindow(screen_frame, None);
+        let frame = self
+            .view
+            .convertRect_fromView(window_frame, Some(&self.window));
+        covered_bottom_edge(
+            bounds_from_rect(self.view.bounds()),
+            bounds_from_rect(frame),
+        )
+        .into()
+    }
+
     fn set_keyboard_height(&self, height: f32) {
         let height = height.max(0.);
         if (self.keyboard_height.get() - height).abs() <= 0.5 {
@@ -712,11 +749,11 @@ impl IosWindowState {
         self.notify_insets_changed();
     }
 
-    pub fn show_keyboard(&self) {
+    fn show_keyboard(&self) {
         self.text_input_view.set_keyboard_visible(true);
     }
 
-    pub fn hide_keyboard(&self) {
+    fn hide_keyboard(&self) {
         self.text_input_view.set_keyboard_visible(false);
     }
 
@@ -728,9 +765,12 @@ impl IosWindowState {
     }
 
     /// Notify the window when its UIKit scene becomes active or inactive.
-    pub fn notify_active_status_change(&self, is_active: bool) {
+    pub(super) fn notify_active_status_change(&self, is_active: bool) {
         log::info!("GPUI iOS: Window active status changed to: {}", is_active);
 
+        // Hover follows activation. Update it first so activation observers see both change.
+        self.hover_status_callback
+            .with(|callback| callback(is_active));
         self.active_status_callback
             .with(|callback| callback(is_active));
     }
@@ -742,11 +782,28 @@ impl IosWindowState {
         }
     }
 
-    pub fn handle_layout_change(&self) {
+    /// UIKit can lay out the view while GPUI is updating a window, so this
+    /// delivers after that update completes.
+    fn report_display_change(&self) {
+        let Some(platform) = self.platform.upgrade() else {
+            return;
+        };
+        let window = self.view.ivars().0.borrow().clone();
+        platform
+            .foreground_executor
+            .spawn(async move {
+                if let Some(window) = window.upgrade() {
+                    window.display_changed_callback.with(|callback| callback());
+                }
+            })
+            .detach();
+    }
+
+    fn handle_layout_change(&self) {
         let view_bounds = self.view.bounds();
         let display = IosDisplay::from_screen(self.window.screen());
         if self.display_id.replace(display.id()) != display.id() {
-            self.display_changed_callback.with(|callback| callback());
+            self.report_display_change();
         }
         let scale = display.scale() as f64;
 
@@ -797,6 +854,23 @@ impl IosWindowState {
 /// Whether UIKit can resolve corner configurations, which arrived in iOS 26.
 fn reports_corner_radii(view: &UIView) -> bool {
     view.respondsToSelector(sel!(effectiveRadiusForCorner:))
+}
+
+fn bounds_from_rect(rect: CGRect) -> Bounds<Pixels> {
+    Bounds {
+        origin: Point::new(px(rect.origin.x as f32), px(rect.origin.y as f32)),
+        size: size(px(rect.size.width as f32), px(rect.size.height as f32)),
+    }
+}
+
+/// The bottom inset that keeps a view's content above the keyboard, or zero if the keyboard
+/// doesn't cover any of the view.
+fn covered_bottom_edge(view: Bounds<Pixels>, keyboard: Bounds<Pixels>) -> Pixels {
+    let covered = view.intersect(&keyboard);
+    if covered.is_empty() {
+        return Pixels::ZERO;
+    }
+    view.bottom() - covered.top()
 }
 
 impl Drop for IosWindow {
@@ -900,7 +974,11 @@ impl PlatformWindow for IosWindow {
 
     fn take_input_handler(&mut self) -> Option<PlatformInputHandler> {
         let handler = self.input_handler.take();
-        self.text_input_view.refresh_keyboard();
+        // A draw takes the handler every frame. With none to take, nothing the
+        // reconciliation reads has changed, so don't schedule one per frame.
+        if handler.is_some() {
+            self.text_input_view.refresh_keyboard();
+        }
         handler
     }
 
@@ -919,12 +997,12 @@ impl PlatformWindow for IosWindow {
     }
 
     fn is_active(&self) -> bool {
-        self.window.isKeyWindow()
+        self.is_key_window()
     }
 
     fn is_hovered(&self) -> bool {
-        // Hover isn't really applicable on iOS
-        false
+        // The backend doesn't track the pointer, so hover follows activation.
+        self.is_active()
     }
 
     fn set_title(&mut self, _title: &str) {
@@ -991,10 +1069,6 @@ impl PlatformWindow for IosWindow {
         self.should_close_callback.set(callback);
     }
 
-    fn on_hit_test_window_control(&self, callback: Box<dyn FnMut() -> Option<WindowControlArea>>) {
-        self.hit_test_callback.set(callback);
-    }
-
     fn on_close(&self, callback: Box<dyn FnOnce()>) {
         self.close_callback.set(callback);
     }
@@ -1003,11 +1077,17 @@ impl PlatformWindow for IosWindow {
         self.appearance_changed_callback.set(callback);
     }
 
-    fn draw(&self, scene: &Scene) {
+    fn draw(&self, scene: &Scene) -> gpui::DrawOutcome {
         self.renderer.lock().draw(scene);
+        gpui::DrawOutcome::Presented
     }
 
-    fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
+    #[cfg(feature = "test-support")]
+    fn render_to_image(&self, scene: &Scene) -> anyhow::Result<gpui::BgraImage> {
+        self.renderer.lock().render_to_image(scene)
+    }
+
+    fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas> {
         self.renderer.lock().sprite_atlas().clone()
     }
 
@@ -1016,7 +1096,7 @@ impl PlatformWindow for IosWindow {
     }
 
     fn gpu_specs(&self) -> Option<GpuSpecs> {
-        None
+        Some(self.renderer.lock().gpu_specs())
     }
 
     fn update_ime_position(&self, _bounds: Bounds<Pixels>) {
@@ -1050,7 +1130,34 @@ impl PlatformWindow for IosWindow {
 
 #[cfg(test)]
 mod tests {
-    use super::CallbackSlot;
+    use super::{CallbackSlot, covered_bottom_edge};
+    use gpui::{Bounds, Pixels, point, px, size};
+
+    const VIEW: Bounds<Pixels> = Bounds {
+        origin: point(px(0.), px(0.)),
+        size: size(px(400.), px(800.)),
+    };
+
+    #[test]
+    fn docked_keyboard_insets_the_view_by_its_height() {
+        let keyboard = Bounds::new(point(px(0.), px(500.)), size(px(400.), px(300.)));
+        assert_eq!(covered_bottom_edge(VIEW, keyboard), px(300.));
+    }
+
+    #[test]
+    fn keyboard_outside_the_view_does_not_inset_it() {
+        let below = Bounds::new(point(px(0.), px(800.)), size(px(400.), px(300.)));
+        assert_eq!(covered_bottom_edge(VIEW, below), px(0.));
+
+        let beside = Bounds::new(point(px(400.), px(500.)), size(px(400.), px(300.)));
+        assert_eq!(covered_bottom_edge(VIEW, beside), px(0.));
+    }
+
+    #[test]
+    fn only_the_covered_part_of_the_keyboard_insets_the_view() {
+        let keyboard = Bounds::new(point(px(-200.), px(700.)), size(px(800.), px(300.)));
+        assert_eq!(covered_bottom_edge(VIEW, keyboard), px(100.));
+    }
 
     #[test]
     fn callback_is_unavailable_during_dispatch_and_restored_afterward() {
