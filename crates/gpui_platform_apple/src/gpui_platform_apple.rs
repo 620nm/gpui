@@ -1,15 +1,9 @@
 #![cfg(any(target_os = "macos", target_os = "ios"))]
-//! Shared Apple rendering, task dispatch, and system services for GPUI.
-//!
-//! This crate renders GPUI scenes directly with Metal on Apple platforms. It
-//! owns GPU resources, text rendering, Keychain access, and thermal notifications
-//! while leaving application lifecycle, windowing, and input to each platform backend.
+//! Shared text rendering, task dispatch, and system services for GPUI on macOS and iOS.
 
 mod dispatcher;
 pub mod display_link;
 pub mod keychain;
-mod metal_atlas;
-pub mod metal_renderer;
 pub mod process_info;
 
 #[cfg(feature = "font-kit")]
@@ -19,7 +13,7 @@ mod text_system;
 
 use objc2::MainThreadMarker;
 
-pub use dispatcher::{AppleActivity, AppleDispatcher};
+pub use dispatcher::{AppleActivity, AppleDispatcher, AppleForegroundSession};
 #[cfg(feature = "font-kit")]
 pub use text_system::AppleTextSystem;
 
