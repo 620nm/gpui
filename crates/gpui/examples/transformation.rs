@@ -12,8 +12,8 @@ use std::{path::PathBuf, time::Duration};
 
 use gpui::{
     Animation, AnimationExt as _, App, Bounds, BoxShadow, Context, Transformation, Window,
-    WindowBounds, WindowOptions, div, hsla, img, percentage, point, prelude::*, px, radians, rgb,
-    size, svg,
+    WindowBounds, WindowOptions, div, hsla, img, point, prelude::*, px, radians, rgb, size, svg,
+    turns,
 };
 use gpui_platform::application;
 
@@ -107,9 +107,7 @@ impl Render for TransformationExample {
                             .child(card().with_animation(
                                 "turning card",
                                 Animation::new(Duration::from_secs(8)).repeat(),
-                                |card, delta| {
-                                    card.transform(Transformation::rotate(percentage(delta)))
-                                },
+                                |card, delta| card.transform(Transformation::rotate(turns(delta))),
                             )),
                     ),
             )
