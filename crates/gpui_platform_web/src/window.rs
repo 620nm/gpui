@@ -1,13 +1,11 @@
 use crate::a11y::WebA11y;
 use crate::display::WebDisplay;
-use crate::events::{
-    ClickState, EventListenerHandle, TouchIds, WebEventListeners, is_mac_platform,
-};
+use crate::event_translation::TouchIds;
+use crate::events::{ClickState, EventListenerHandle, WebEventListeners, is_mac_platform};
 use crate::ime_mirror::ImeMirror;
 use crate::platform::WebWindowLifecycle;
 use crate::viewport::WebViewport;
 use gpui_util::collections::FxHashSet;
-use std::sync::Arc;
 use std::{cell::Cell, cell::RefCell, rc::Rc};
 
 use gpui::{
@@ -15,8 +13,8 @@ use gpui::{
     FrameRequestSource, GpuSpecs, Modifiers, MouseButton, Pixels, PlatformAtlas, PlatformDisplay,
     PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton, PromptLevel,
     RequestFrameOptions, ResizeEdge, Scene, Size, TextInputConfiguration, TextInputStateChange,
-    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowControls,
-    WindowDecorations, WindowInsets, WindowParams, WindowVisibility, point, px,
+    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControls, WindowInsets,
+    WindowParams, WindowVisibility, point, px,
 };
 use gpui_renderer_wgpu::{WgpuContext, WgpuRenderer, WgpuSurfaceConfig, wgpu};
 use wasm_bindgen::prelude::*;
@@ -34,7 +32,6 @@ pub(crate) struct WebWindowCallbacks {
     pub(crate) should_close: Option<Box<dyn FnMut() -> bool>>,
     pub(crate) close: Option<Box<dyn FnOnce()>>,
     pub(crate) appearance_changed: Option<Box<dyn FnMut()>>,
-    pub(crate) hit_test_window_control: Option<Box<dyn FnMut() -> Option<WindowControlArea>>>,
 }
 
 pub(crate) struct WebWindowMutableState {
@@ -43,7 +40,6 @@ pub(crate) struct WebWindowMutableState {
     pub(crate) bounds: Bounds<Pixels>,
     pub(crate) scale_factor: f32,
     pub(crate) max_texture_dimension: u32,
-    pub(crate) title: String,
     pub(crate) input_handler: Option<PlatformInputHandler>,
     pub(crate) is_fullscreen: bool,
     pub(crate) is_active: bool,
@@ -150,7 +146,7 @@ impl WebWindow {
 
     pub(crate) fn new(
         _handle: AnyWindowHandle,
-        _params: WindowParams,
+        params: WindowParams,
         context: &WgpuContext,
         canvas: web_sys::HtmlCanvasElement,
         surface: wgpu::Surface<'static>,
@@ -199,7 +195,6 @@ impl WebWindow {
             bounds: initial_bounds,
             scale_factor: dpr,
             max_texture_dimension,
-            title: String::new(),
             input_handler: None,
             is_fullscreen: false,
             is_active: document_is_active(&browser_window),
@@ -271,6 +266,10 @@ impl WebWindow {
                     None
                 }
             };
+
+        if let Some(title) = params.titlebar.and_then(|titlebar| titlebar.title) {
+            document.set_title(&title);
+        }
 
         Ok(Self {
             inner,
@@ -395,6 +394,7 @@ impl WebWindow {
                 |callbacks| &mut callbacks.request_frame,
                 |callback| {
                     callback(RequestFrameOptions {
+                        bypass_inactive_throttling: false,
                         require_presentation: true,
                         force_render: true,
                         signal_at: None,
@@ -471,6 +471,7 @@ impl WebWindowInner {
                 |callbacks| &mut callbacks.request_frame,
                 |callback| {
                     callback(RequestFrameOptions {
+                        bypass_inactive_throttling: false,
                         require_presentation: false,
                         force_render: false,
                         signal_at: None,
@@ -916,8 +917,15 @@ impl PlatformWindow for WebWindow {
         self.inner.state.borrow().background_appearance
     }
 
+    fn get_title(&self) -> String {
+        self.inner
+            .browser_window
+            .document()
+            .map(|document| document.title())
+            .unwrap_or_default()
+    }
+
     fn set_title(&mut self, title: &str) {
-        self.inner.state.borrow_mut().title = title.to_owned();
         if let Some(document) = self.inner.browser_window.document() {
             document.set_title(title);
         }
@@ -1010,15 +1018,11 @@ impl PlatformWindow for WebWindow {
         self.inner.callbacks.borrow_mut().close = Some(callback);
     }
 
-    fn on_hit_test_window_control(&self, callback: Box<dyn FnMut() -> Option<WindowControlArea>>) {
-        self.inner.callbacks.borrow_mut().hit_test_window_control = Some(callback);
-    }
-
     fn on_appearance_changed(&self, callback: Box<dyn FnMut()>) {
         self.inner.callbacks.borrow_mut().appearance_changed = Some(callback);
     }
 
-    fn draw(&self, scene: &Scene) {
+    fn draw(&self, scene: &Scene) -> gpui::DrawOutcome {
         if let Some((width, height)) = self.inner.pending_physical_size.take() {
             if self.inner.canvas.width() != width || self.inner.canvas.height() != height {
                 self.inner.canvas.set_width(width);
@@ -1034,9 +1038,10 @@ impl PlatformWindow for WebWindow {
         }
 
         self.inner.state.borrow_mut().renderer.draw(scene);
+        gpui::DrawOutcome::Presented
     }
 
-    fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
+    fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas> {
         self.inner.state.borrow().renderer.sprite_atlas().clone()
     }
 
@@ -1082,8 +1087,6 @@ impl PlatformWindow for WebWindow {
             .ime_mirror
             .set_caret_bounds(Bounds::new(canvas_origin + origin, size));
     }
-
-    fn request_decorations(&self, _decorations: WindowDecorations) {}
 
     fn show_window_menu(&self, _position: Point<Pixels>) {}
 

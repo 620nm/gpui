@@ -13,20 +13,28 @@ mod a11y;
 mod a11y_tree;
 #[cfg(target_family = "wasm")]
 mod canvas_text;
+#[cfg(any(target_family = "wasm", test))]
+mod clipboard_image;
 #[cfg(target_family = "wasm")]
 mod dispatcher;
 #[cfg(target_family = "wasm")]
 mod display;
+#[cfg(any(target_family = "wasm", test))]
+mod event_translation;
 #[cfg(target_family = "wasm")]
 mod events;
 #[cfg(any(target_family = "wasm", test))]
 mod glyph_cache;
 #[cfg(target_family = "wasm")]
 mod http_client;
+#[cfg(any(target_family = "wasm", test))]
+mod idle_timeout;
 #[cfg(target_family = "wasm")]
 mod ime_mirror;
 #[cfg(target_family = "wasm")]
 mod keyboard;
+#[cfg(any(target_family = "wasm", test))]
+mod line_endings;
 #[cfg(target_family = "wasm")]
 mod logging;
 #[cfg(target_family = "wasm")]
@@ -41,7 +49,7 @@ mod viewport;
 mod window;
 
 #[cfg(target_family = "wasm")]
-pub use dispatcher::WebDispatcher;
+pub use dispatcher::{WebDispatcher, WebForegroundSession};
 #[cfg(target_family = "wasm")]
 pub use display::WebDisplay;
 #[cfg(target_family = "wasm")]
