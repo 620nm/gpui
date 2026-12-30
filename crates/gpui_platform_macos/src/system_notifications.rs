@@ -17,8 +17,8 @@ use block2::RcBlock;
 use futures::StreamExt as _;
 use futures::channel::{mpsc, oneshot};
 use gpui::{
-    BackgroundExecutor, ForegroundExecutor, SharedString, SystemNotification,
-    SystemNotificationAction, SystemNotificationResponse, Task,
+    ForegroundExecutor, SharedString, SystemNotification, SystemNotificationAction,
+    SystemNotificationResponse, Task,
 };
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{Bool, ProtocolObject};
@@ -64,7 +64,6 @@ impl SystemNotificationState {
     pub(crate) fn send(
         &mut self,
         foreground_executor: &ForegroundExecutor,
-        background_executor: &BackgroundExecutor,
         command: NotificationCommand,
     ) -> Task<()> {
         self.initialize(foreground_executor);
@@ -76,7 +75,7 @@ impl SystemNotificationState {
             log::error!("system notification worker disconnected: {error}");
             return Task::ready(());
         }
-        background_executor.spawn(async move {
+        foreground_executor.background_executor().spawn(async move {
             if let Err(error) = completion.await {
                 log::error!(
                     "system notification worker stopped before completing a command: {error}"
@@ -124,7 +123,7 @@ impl SystemNotificationState {
             mpsc::unbounded::<(NotificationCommand, oneshot::Sender<()>)>();
         // The task ends once this state drops its command sender.
         executor
-            .scheduler_executor()
+            .background_executor()
             .dedicated()
             .name("system-notifications")
             .spawn(move |_| async move {
@@ -207,7 +206,7 @@ impl NotificationCenter {
 
         let content = UNMutableNotificationContent::new();
         content.setTitle(&NSString::from_str(&notification.title));
-        content.setBody(&NSString::from_str(&notification.body));
+        content.setBody(&NSString::from_str(&escape_body(&notification.body)));
         if !notification.actions.is_empty() {
             let category_identifier = self.register_category(&notification.actions);
             content.setCategoryIdentifier(&NSString::from_str(&category_identifier));
@@ -281,6 +280,14 @@ impl NotificationCenter {
         self.center
             .removeDeliveredNotificationsWithIdentifiers(&identifiers);
     }
+}
+
+/// The system replaces `%%` in a notification's body with `%` and strips other
+/// printf-style escapes. Apple documents this only for the body, not the title.
+///
+/// <https://developer.apple.com/documentation/usernotifications/unmutablenotificationcontent/body>
+fn escape_body(body: &str) -> String {
+    body.replace('%', "%%")
 }
 
 struct DelegateIvars {
@@ -357,6 +364,14 @@ mod tests {
     use super::*;
     use futures::FutureExt as _;
 
+    #[test]
+    fn body_percent_signs_are_escaped() {
+        assert_eq!(
+            escape_body("50% done, %d and %% <b>"),
+            "50%% done, %%d and %%%% <b>"
+        );
+    }
+
     #[gpui::test]
     async fn test_notification_commands_do_not_wait_for_the_service(cx: &mut gpui::TestAppContext) {
         let (sender, mut receiver) = mpsc::unbounded();
@@ -375,18 +390,15 @@ mod tests {
         // No service consumes commands until after every UI call has returned.
         let mut tasks = [
             state.send(
-                &cx.foreground_executor,
-                &cx.background_executor,
+                cx.foreground_executor(),
                 NotificationCommand::Show(notification.clone()),
             ),
             state.send(
-                &cx.foreground_executor,
-                &cx.background_executor,
+                cx.foreground_executor(),
                 NotificationCommand::Dismiss("thread".into()),
             ),
             state.send(
-                &cx.foreground_executor,
-                &cx.background_executor,
+                cx.foreground_executor(),
                 NotificationCommand::Show(notification.clone()),
             ),
         ];

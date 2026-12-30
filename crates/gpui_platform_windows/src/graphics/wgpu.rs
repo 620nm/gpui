@@ -1,11 +1,13 @@
-use std::{sync::Arc, time::Instant};
+use std::{cell::Cell, rc::Rc, time::Instant};
 
 use anyhow::{Context as _, Result};
 use gpui::{DevicePixels, GpuSpecs, PlatformAtlas, Scene, Size, WindowBackgroundAppearance};
 use gpui_renderer_wgpu::{GpuContext, WgpuRenderer, WgpuSurfaceConfig};
 use raw_window_handle as rwh;
+use windows::Win32::Foundation::HWND;
 
-use crate::{FontRenderingParams, HWND, SafeHwnd};
+use crate::direct_write::FontRenderingParams;
+use crate::wrapper::SafeHwnd;
 
 #[derive(Clone, Default)]
 pub(crate) struct GraphicsSession {
@@ -54,7 +56,7 @@ impl GraphicsSession {
         Ok(GraphicsRenderer {
             renderer,
             window,
-            retry: None,
+            recover_at: None,
         })
     }
 }
@@ -79,12 +81,7 @@ impl rwh::HasDisplayHandle for SurfaceWindow {
 pub(crate) struct GraphicsRenderer {
     renderer: WgpuRenderer,
     window: SurfaceWindow,
-    retry: Option<Retry>,
-}
-
-enum Retry {
-    Present,
-    RecoverAt(Instant),
+    recover_at: Option<Instant>,
 }
 
 impl GraphicsRenderer {
@@ -92,44 +89,44 @@ impl GraphicsRenderer {
         self.renderer.update_drawable_size(size);
     }
 
-    pub(crate) fn needs_present(&self) -> bool {
-        match self.retry {
-            Some(Retry::Present) => true,
-            Some(Retry::RecoverAt(at)) => Instant::now() >= at,
-            None => false,
-        }
-    }
-
-    /// Only a new atlas requires rebuilding the scene. A missed presentation
-    /// can replay the current scene on the next vsync.
-    pub(crate) fn draw_needs_refresh(
+    /// GPUI retries a deferred presentation with the same scene. Only a new
+    /// atlas requires rebuilding the scene and bypassing cached views.
+    pub(crate) fn draw(
         &mut self,
         scene: &Scene,
         background: WindowBackgroundAppearance,
-    ) -> bool {
+        force_render_pending: &Cell<bool>,
+    ) -> gpui::DrawOutcome {
         if self.renderer.device_lost() {
             let now = Instant::now();
-            let Some(Retry::RecoverAt(at)) = self.retry else {
-                self.retry = Some(Retry::RecoverAt(now + WgpuRenderer::RECOVERY_DELAY));
-                return false;
-            };
-            if now < at {
-                return false;
+            let at = self
+                .recover_at
+                .get_or_insert(now + WgpuRenderer::RECOVERY_DELAY);
+            if now >= *at {
+                match self.renderer.recover(&self.window) {
+                    Ok(()) => {
+                        self.recover_at = None;
+                        force_render_pending.set(true);
+                    }
+                    Err(error) => {
+                        log::warn!("GPU recovery failed, will retry: {error:#}");
+                        *at = Instant::now() + WgpuRenderer::RECOVERY_DELAY;
+                    }
+                }
             }
-            if let Err(error) = self.renderer.recover(&self.window) {
-                log::warn!("GPU recovery failed, will retry: {error:#}");
-                self.retry = Some(Retry::RecoverAt(
-                    Instant::now() + WgpuRenderer::RECOVERY_DELAY,
-                ));
-                return false;
-            }
-            self.retry = None;
-            return true;
+            return gpui::DrawOutcome::Deferred;
         }
         self.renderer
             .update_transparency(background != WindowBackgroundAppearance::Opaque);
-        self.retry = (!self.renderer.draw(scene)).then_some(Retry::Present);
-        self.renderer.needs_redraw()
+        let presented = self.renderer.draw(scene);
+        if self.renderer.needs_redraw() {
+            force_render_pending.set(true);
+        }
+        if presented {
+            gpui::DrawOutcome::Presented
+        } else {
+            gpui::DrawOutcome::Deferred
+        }
     }
 
     #[cfg(feature = "test-support")]
@@ -137,17 +134,15 @@ impl GraphicsRenderer {
         &mut self,
         scene: &Scene,
         background: WindowBackgroundAppearance,
-    ) -> Result<image::RgbaImage> {
-        self.renderer
-            .update_transparency(background != WindowBackgroundAppearance::Opaque);
-        self.renderer.render_to_image(scene)
+    ) -> Result<gpui::BgraImage> {
+        self.renderer.render_to_image(scene, background)
     }
 
     pub(crate) fn destroy(&mut self) {
         self.renderer.destroy();
     }
 
-    pub(crate) fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
+    pub(crate) fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas> {
         self.renderer.sprite_atlas().clone()
     }
 
@@ -199,30 +194,37 @@ mod tests {
         let mut window = graphics.create_renderer(
             hwnd,
             size(DevicePixels(96), DevicePixels(64)),
-            crate::system_font_rendering_params(),
+            crate::direct_write::system_font_rendering_params(),
         )?;
         let scene = Scene::default();
         let background = WindowBackgroundAppearance::Opaque;
         assert_eq!(
-            window.render_to_image(&scene, background)?.dimensions(),
-            (96, 64)
+            window.render_to_image(&scene, background)?.size(),
+            size(DevicePixels(96), DevicePixels(64))
         );
 
-        assert!(!window.draw_needs_refresh(&scene, background));
-        assert!(!window.needs_present());
+        let force_render_pending = Cell::new(false);
+        assert_eq!(
+            window.draw(&scene, background, &force_render_pending),
+            gpui::DrawOutcome::Presented
+        );
+        assert!(!force_render_pending.get());
 
         // Missing the surface requires another presentation, not a new scene.
         window.renderer.unconfigure_surface();
-        assert!(!window.draw_needs_refresh(&scene, background));
-        assert!(window.needs_present());
+        assert_eq!(
+            window.draw(&scene, background, &force_render_pending),
+            gpui::DrawOutcome::Deferred
+        );
+        assert!(!force_render_pending.get());
 
         // Exercise the new-device path without resetting the system GPU.
         window.resize(size(DevicePixels(43), DevicePixels(27)));
         graphics.context.borrow_mut().take();
         window.renderer.recover(&window.window)?;
         assert_eq!(
-            window.render_to_image(&scene, background)?.dimensions(),
-            (43, 27)
+            window.render_to_image(&scene, background)?.size(),
+            size(DevicePixels(43), DevicePixels(27))
         );
         window.destroy();
         assert!(window.render_to_image(&scene, background).is_err());

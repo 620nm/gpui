@@ -1,0 +1,1 @@
+gpui: `Window::paint_image` takes a final `Option<Hsla>` to multiply the image color and alpha. Pass `None` for untinted images and set `tint: gpui::white()` in existing `PolychromeSprite` literals. With `None` and opacity below 1, the order of alpha multiplication on the general shader path can change the result by one unit in the last place.
