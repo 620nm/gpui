@@ -9,7 +9,7 @@ const chrome = process.env.CHROME ??
     (process.platform === "darwin"
         ? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
         : "chromium");
-const output = path.join(
+const output = process.env.GPUI_BROWSER_OUTPUT ?? path.join(
     path.dirname(fileURLToPath(import.meta.url)),
     "target",
     "canvas-fallback-test",
@@ -133,6 +133,17 @@ try {
     `);
     const key = (key, meta = false) => evaluate(`sendKey(${JSON.stringify(key)}, ${meta})`);
     const insert = text => call("Input.insertText", { text });
+    const replaceAll = async text => {
+        await key("a", true);
+        // Exercise a browser replacement, not an append before GPUI mirrors Select All.
+        await evaluate(`(async () => {
+            const input = document.querySelector("textarea");
+            while (!input.value || input.selectionStart !== 0 || input.selectionEnd !== input.value.length) {
+                await new Promise(requestAnimationFrame);
+            }
+        })()`);
+        await insert(text);
+    };
     const readText = async () => {
         await key("a", true);
         await evaluate('copiedText = ""');
@@ -159,8 +170,9 @@ try {
     assert.ok(afterText.top > 0 && afterText.height > 1, "The mirror should cover the input line");
     await key("ArrowLeft");
     assert.ok((await mirrorBounds()).left < afterText.left, "The IME mirror should follow the caret");
-    await key("a", true);
-    await insert("😀😀😀");
+    await replaceAll("Hello!");
+    assert.equal(await readText(), "Hello!");
+    await replaceAll("😀😀😀");
     await delay(200);
     assert.equal(await rasterCount("😀"), 1, "Repeated emoji should share one atlas image");
     assert.equal(await readText(), "😀😀😀");
@@ -169,8 +181,7 @@ try {
     await delay(200);
     assert.equal(await rasterCount("😀"), 1, "Caret movement should not rerasterize emoji");
 
-    await key("a", true);
-    await insert("🕸🕸🕸");
+    await replaceAll("🕸🕸🕸");
     await delay(200);
     assert.equal(await rasterCount("🕸"), 1, "Repeated text-default emoji should share one atlas image");
     assert.equal(await readText(), "🕸🕸🕸");
@@ -200,11 +211,40 @@ try {
     await key("Backspace");
     assert.equal(await readText(), text.slice(0, -"👨‍👩‍👧‍👦Z".length));
 
+    // The textarea turns a carriage return into a line feed. The document must keep it.
+    await key("a", true);
+    await evaluate(`{
+        const clipboardData = new DataTransfer();
+        clipboardData.setData("text/plain", "one\\rtwo");
+        document.querySelector("textarea").dispatchEvent(
+            new ClipboardEvent("paste", { clipboardData, bubbles: true, cancelable: true }),
+        );
+    }`);
+    // A key press makes GPUI write the new text into the textarea.
+    await key("ArrowRight");
+    await delay(200);
+    await insert("!");
+    await delay(200);
+    assert.equal(await readText(), "one\rtwo!");
+
     await key("a", true);
     await evaluate("canvasCalls = []");
     await insert("ش");
     await delay(200);
     assert.equal(await evaluate("canvasCalls.length"), 0, "Unsupported scripts should stay native");
+
+    // A page or frame without the focus still shows the cursor of what is under the pointer.
+    await evaluate(`
+        document.hasFocus = () => false;
+        dispatchEvent(new Event("blur"));
+    `);
+    const cursors = new Set();
+    for (let y = 5; y < 200; y += 10) {
+        await call("Input.dispatchMouseEvent", { type: "mouseMoved", x: 100, y });
+        await delay(30);
+        cursors.add(await evaluate("getComputedStyle(document.body).cursor"));
+    }
+    assert.ok(cursors.has("text"), "The text input should show a text cursor without the focus");
     assert.deepEqual(errors, [], "Browser reported errors");
     console.log(`Canvas fallback checks passed. Screenshot and browser log: ${output}`);
 } finally {
