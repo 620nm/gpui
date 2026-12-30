@@ -213,7 +213,7 @@ fn headless_renderer_blends_translucent_custom_surfaces() -> anyhow::Result<()> 
 
             let image = renderer.render_scene_to_image(&scene, device_size(64, 32))?;
             assert_pixel(&image, 8, 16, RED);
-            let actual = image.get_pixel(32, 16).0;
+            let actual = rgba_pixel(&image, 32, 16);
             assert!(
                 actual
                     .iter()
@@ -510,8 +510,8 @@ fn custom_surface_preserves_pixels_and_filters_only_when_scaled() -> anyhow::Res
     scene.finish();
 
     let image = renderer.render_scene_to_image(&scene, device_size(7, 1))?;
-    assert_eq!(image.get_pixel(1, 0).0, RED);
-    assert_eq!(image.get_pixel(2, 0).0, BLUE);
+    assert_eq!(rgba_pixel(&image, 1, 0), RED);
+    assert_eq!(rgba_pixel(&image, 2, 0), BLUE);
     assert_pixel(&image, 5, 0, [128, 0, 128, 255]);
     renderer.check_gpu_errors()
 }
