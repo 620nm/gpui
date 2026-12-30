@@ -1,115 +1,182 @@
-use crate::{PlatformDispatcher, RunnableMeta};
-use async_task::Runnable;
-use futures::channel::oneshot;
+use crate::{ForegroundExecutor, PlatformDispatcher, RunnableMeta};
 use gpui_scheduler::{
-    Clock, DedicatedOptions, LocalExecutor, Priority, Scheduler, SessionId, Task, TestScheduler,
-    Timer, spawn_dedicated_thread_with,
+    Clock, Coalesced, DedicatedExecutor, DedicatedOptions, Instant, LocalDispatch, LocalSession,
+    NextIdleTurn, NotifyMode, ParkGuard, PerTurn, Priority, Runnable, Scheduler, SystemTime, Timer,
+    TurnKind, WakeStatus,
 };
-use gpui_scheduler::{Instant, SystemTime};
-#[cfg(not(target_family = "wasm"))]
-use std::task::{Context, Poll};
-use std::{
-    any::Any,
-    future::Future,
-    pin::Pin,
-    sync::{
-        Arc,
-        atomic::{AtomicU16, Ordering},
-    },
-    time::Duration,
-};
+use std::{rc::Rc, sync::Arc, time::Duration};
+
+/// Owns the main thread's local futures and runs turns with GPUI task profiling.
+///
+/// Dropping or closing the session cancels all remaining main-thread tasks on
+/// the thread that owns it. See [`Self::close`] for what their awaiters find.
+pub struct ForegroundSession<M: NotifyMode = PerTurn> {
+    session: Rc<LocalSession<M>>,
+}
+
+impl ForegroundSession<PerTurn> {
+    /// Creates a session that `driver` gives its turns.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn for_test(driver: &gpui_scheduler::TestDriver) -> Self {
+        Self {
+            session: driver.foreground_session(),
+        }
+    }
+
+    /// Creates a foreground session on the current thread backed by `dispatcher`.
+    ///
+    /// `notify` is called once for each turn the session needs, with its
+    /// [`LocalDispatch`] policy, from whichever thread scheduled the turn. The
+    /// platform's event loop answers each call with one [`Self::turn_kind`] or
+    /// [`Self::turn`] on this thread.
+    ///
+    /// `notify` should not panic, as that leaves a turn queued that the event
+    /// loop never hears of. A call that another thread had already begun can
+    /// still arrive after [`Self::close`] returns.
+    pub fn new(
+        dispatcher: Arc<dyn PlatformDispatcher>,
+        notify: impl Fn(LocalDispatch) + Send + Sync + 'static,
+    ) -> Self {
+        let scheduler: Arc<dyn Scheduler> = Arc::new(PlatformScheduler::new(dispatcher));
+        Self::from_session(LocalSession::new(scheduler, notify))
+    }
+
+    /// Returns the number of [`LocalDispatch::WhenIdle`] turns currently queued
+    /// in this session's inbox.
+    pub fn pending_idle_turns(&self) -> usize {
+        self.session.pending_idle_turns()
+    }
+
+    /// Returns the earliest [`LocalDispatch::WhenIdle`] turn queued in this
+    /// session's inbox on the scheduler's [`Clock`].
+    pub fn next_idle_turn(&self) -> NextIdleTurn {
+        self.session.next_idle_turn()
+    }
+
+    /// Runs at most one queued turn matching `kind`, returning whether one ran.
+    pub fn turn_kind(&self, kind: TurnKind) -> bool {
+        self.session.turn_kind_with(kind, profile_turn)
+    }
+}
+
+impl ForegroundSession<Coalesced> {
+    /// Creates a foreground session on the current thread that coalesces wake
+    /// notifications until [`Self::rearm_wake`] re-arms them.
+    ///
+    /// `wake` is called from whichever thread queues work while no wake is in
+    /// flight. The platform's event loop answers it by calling [`Self::turn`]
+    /// on this thread until it returns `false`, then [`Self::rearm_wake`], or
+    /// [`Self::rearm_or_wake`] to yield with turns still queued.
+    ///
+    /// `wake` should not panic. If it does, the work stays queued and the next
+    /// submission calls `wake` again. A call that another thread had already
+    /// begun can still arrive after [`Self::close`] returns.
+    pub fn with_wake(
+        dispatcher: Arc<dyn PlatformDispatcher>,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
+        let scheduler: Arc<dyn Scheduler> = Arc::new(PlatformScheduler::new(dispatcher));
+        Self::from_session(LocalSession::with_wake(scheduler, wake))
+    }
+
+    /// Re-arms a coalesced wake notification if no turns remain queued.
+    pub fn rearm_wake(&self) -> WakeStatus {
+        self.session.rearm_wake()
+    }
+
+    /// Re-arms a coalesced wake notification if no turns remain queued, or calls
+    /// `wake` to schedule another slice when work remains.
+    pub fn rearm_or_wake(&self) {
+        self.session.rearm_or_wake();
+    }
+}
+
+impl<M: NotifyMode> ForegroundSession<M> {
+    fn from_session(session: LocalSession<M>) -> Self {
+        let session = Rc::new(session);
+        #[cfg(feature = "profiler")]
+        crate::profiler::journal::register_foreground_session(&session);
+        Self { session }
+    }
+
+    /// Creates a [`ForegroundExecutor`] that spawns onto this session.
+    pub fn executor(&self) -> ForegroundExecutor {
+        self.session.executor().into()
+    }
+
+    /// Returns the number of turns currently queued in this session's inbox.
+    pub fn pending_turns(&self) -> usize {
+        self.session.pending_turns()
+    }
+
+    /// Returns whether at least one turn is queued in this session's inbox.
+    pub fn has_pending_turns(&self) -> bool {
+        self.pending_turns() > 0
+    }
+
+    /// Runs at most one queued turn of any kind, returning whether one ran.
+    pub fn turn(&self) -> bool {
+        self.session.turn_with(profile_turn)
+    }
+
+    /// Cancels every task without polling it and rejects new ones.
+    ///
+    /// The main thread closes its session when the application quits, while
+    /// background work keeps running until the process exits. Awaiting one of
+    /// the cancelled [`Task`](crate::Task)s, or one spawned on this session
+    /// later, therefore stays pending instead of panicking as it does for other
+    /// sessions. [`Task::fallible`](crate::Task::fallible) resolves to `None`.
+    pub fn close(&self) {
+        self.session.close_at_exit();
+    }
+}
+
+fn profile_turn(metadata: RunnableMeta) -> impl Drop {
+    crate::profiler::update_running_task(metadata.spawned(), metadata.location());
+    gpui_util::defer(|| {
+        crate::profiler::save_task_timing();
+    })
+}
+
+impl<M: NotifyMode> Drop for ForegroundSession<M> {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
 
 /// A production implementation of [`Scheduler`] that wraps a [`PlatformDispatcher`].
 ///
 /// This allows GPUI to use the gpui_scheduler crate's executor types with the platform's
 /// native dispatch mechanisms (e.g., Grand Central Dispatch on macOS).
-pub struct PlatformScheduler {
+pub(crate) struct PlatformScheduler {
     dispatcher: Arc<dyn PlatformDispatcher>,
     clock: Arc<PlatformClock>,
-    next_session_id: AtomicU16,
-    #[cfg(feature = "profiler")]
-    foreground_runnables: crate::profiler::journal::ForegroundRunnableCounter,
 }
 
 impl PlatformScheduler {
-    pub fn new(dispatcher: Arc<dyn PlatformDispatcher>) -> Self {
+    pub(crate) fn new(dispatcher: Arc<dyn PlatformDispatcher>) -> Self {
         Self {
             dispatcher: dispatcher.clone(),
             clock: Arc::new(PlatformClock { dispatcher }),
-            next_session_id: AtomicU16::new(0),
-            #[cfg(feature = "profiler")]
-            foreground_runnables: crate::profiler::journal::foreground_runnable_counter(),
         }
-    }
-
-    pub fn foreground_executor(self: &Arc<Self>) -> LocalExecutor {
-        let session_id = self.next_session_id();
-        let scheduler = Arc::downgrade(self);
-        LocalExecutor::new(session_id, self.clone(), move |runnable| {
-            if let Some(scheduler) = scheduler.upgrade() {
-                scheduler.schedule_local(session_id, runnable);
-            }
-        })
-    }
-
-    fn next_session_id(&self) -> SessionId {
-        SessionId::new(self.next_session_id.fetch_add(1, Ordering::SeqCst))
-    }
-
-    #[cfg(feature = "profiler")]
-    pub(crate) fn foreground_runnable_counter(
-        &self,
-    ) -> crate::profiler::journal::ForegroundRunnableCounter {
-        self.foreground_runnables.clone()
     }
 }
 
 impl Scheduler for PlatformScheduler {
-    #[cfg(not(target_family = "wasm"))]
-    fn block(
-        &self,
-        _session_id: Option<SessionId>,
-        mut future: Pin<&mut dyn Future<Output = ()>>,
-        timeout: Option<Duration>,
-    ) -> bool {
-        use waker_fn::waker_fn;
-        let deadline = timeout.map(|t| Instant::now() + t);
-        let parker = parking::Parker::new();
-        let unparker = parker.unparker();
-        let waker = waker_fn(move || {
-            unparker.unpark();
-        });
-        let mut cx = Context::from_waker(&waker);
-        if let Poll::Ready(()) = future.as_mut().poll(&mut cx) {
-            return true;
-        }
-
-        let park_deadline = |deadline: Instant| {
-            // Timer expirations are only delivered every ~15.6 milliseconds by default on Windows.
-            // We increase the resolution during this wait so that short timeouts stay reasonably short.
-            let _timer_guard = self.dispatcher.increase_timer_resolution();
-            parker.park_deadline(deadline)
-        };
-
-        loop {
-            match deadline {
-                Some(deadline) if !park_deadline(deadline) && deadline <= Instant::now() => {
-                    return false;
-                }
-                Some(_) => (),
-                None => parker.park(),
-            }
-            if let Poll::Ready(()) = future.as_mut().poll(&mut cx) {
-                break true;
-            }
-        }
+    fn is_main_thread(&self) -> bool {
+        self.dispatcher.is_main_thread()
     }
 
-    fn schedule_local(&self, _session_id: SessionId, runnable: Runnable<RunnableMeta>) {
-        #[cfg(feature = "profiler")]
-        self.foreground_runnables.queued();
-        self.dispatcher
-            .dispatch_on_main_thread(runnable, Priority::default());
+    fn num_cpus(&self) -> usize {
+        num_cpus::get()
+    }
+
+    fn idle_time_remaining(&self) -> Option<Duration> {
+        self.dispatcher.idle_time_remaining()
+    }
+
+    fn prepare_timed_park(&self) -> Option<ParkGuard> {
+        self.dispatcher.increase_timer_resolution()
     }
 
     fn schedule_background_with_priority(
@@ -120,71 +187,28 @@ impl Scheduler for PlatformScheduler {
         self.dispatcher.dispatch(runnable, priority);
     }
 
-    fn spawn_realtime(&self, f: Box<dyn FnOnce() + Send>) {
-        self.dispatcher.spawn_realtime(f);
+    fn schedule_blocking(&self, runnable: Runnable<RunnableMeta>) {
+        self.dispatcher.dispatch_blocking(runnable);
     }
 
     #[track_caller]
     fn timer(&self, duration: Duration) -> Timer {
-        let (tx, rx) = oneshot::channel();
-        let dispatcher = self.dispatcher.clone();
-
-        // Create a runnable that will send the completion signal
-        let location = std::panic::Location::caller();
-        let (runnable, _task) = async_task::Builder::new()
-            .metadata(RunnableMeta {
-                location,
-                spawned: gpui_scheduler::SpawnTime(Instant::now()),
-            })
-            .spawn(
-                move |_| async move {
-                    let _ = tx.send(());
-                },
-                move |runnable| {
-                    dispatcher.dispatch_after(duration, runnable);
-                },
-            );
-        runnable.schedule();
-
-        Timer::new(rx)
+        let (timer, runnable) = Timer::runnable();
+        self.dispatcher.dispatch_after(duration, runnable);
+        timer
     }
 
     fn clock(&self) -> Arc<dyn Clock> {
         self.clock.clone()
     }
 
-    fn spawn_dedicated(
-        self: Arc<Self>,
-        f: Box<
-            dyn FnOnce(
-                    LocalExecutor,
-                )
-                    -> Pin<Box<dyn Future<Output = Box<dyn Any + Send + Sync>> + 'static>>
-                + Send
-                + 'static,
-        >,
-    ) -> Task<Box<dyn Any + Send + Sync>> {
-        self.spawn_dedicated_with(DedicatedOptions::default(), f)
-    }
-
-    fn spawn_dedicated_with(
-        self: Arc<Self>,
-        options: DedicatedOptions,
-        f: Box<
-            dyn FnOnce(
-                    LocalExecutor,
-                )
-                    -> Pin<Box<dyn Future<Output = Box<dyn Any + Send + Sync>> + 'static>>
-                + Send
-                + 'static,
-        >,
-    ) -> Task<Box<dyn Any + Send + Sync>> {
-        let session_id = self.next_session_id();
-        spawn_dedicated_thread_with(session_id, self, options, move |executor| f(executor))
-    }
-
-    fn as_test(&self) -> Option<&TestScheduler> {
-        None
+    fn start_dedicated_session(self: Arc<Self>, options: DedicatedOptions) -> DedicatedExecutor {
+        let dispatcher = self.dispatcher.clone();
+        DedicatedExecutor::start_thread(self, options, move |name, priority, body| {
+            dispatcher
+                .spawn_dedicated_thread(name, priority, body)
+                .expect("failed to spawn dedicated thread")
+        })
     }
 }
 
@@ -207,11 +231,24 @@ impl Clock for PlatformClock {
 mod tests {
     use super::*;
     use crate::RunnableVariant;
-    use gpui_scheduler::BackgroundExecutor;
+    use futures::channel::oneshot;
+    use gpui_scheduler::{BackgroundExecutor, ThreadPriority};
 
-    // `spawn_dedicated` shouldn't touch the platform dispatcher at all;
-    // panicking on every method ensures the test catches it if it does.
-    struct SmokeDispatcher;
+    #[derive(Default)]
+    struct SmokeDispatcher {
+        expected_priority: ThreadPriority,
+        delayed_start: Option<std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>>,
+        timer_resolution_acquires: std::sync::atomic::AtomicUsize,
+        timer_resolution_releases: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    fn background_executor(expected_priority: ThreadPriority) -> BackgroundExecutor {
+        let dispatcher = Arc::new(SmokeDispatcher {
+            expected_priority,
+            ..Default::default()
+        });
+        BackgroundExecutor::new(Arc::new(PlatformScheduler::new(dispatcher)))
+    }
 
     impl PlatformDispatcher for SmokeDispatcher {
         fn is_main_thread(&self) -> bool {
@@ -220,22 +257,126 @@ mod tests {
         fn dispatch(&self, _runnable: RunnableVariant, _priority: Priority) {
             panic!("SmokeDispatcher should not be asked to dispatch in this test");
         }
-        fn dispatch_on_main_thread(&self, _runnable: RunnableVariant, _priority: Priority) {
-            panic!("SmokeDispatcher does not implement a main thread");
+        fn idle_time_remaining(&self) -> Option<Duration> {
+            Some(Duration::from_millis(5))
         }
         fn dispatch_after(&self, _duration: Duration, _runnable: RunnableVariant) {
             panic!("SmokeDispatcher does not implement timers");
         }
-        fn spawn_realtime(&self, _f: Box<dyn FnOnce() + Send>) {
-            panic!("SmokeDispatcher does not implement realtime");
+        fn spawn_dedicated_thread(
+            &self,
+            name: String,
+            priority: ThreadPriority,
+            body: Box<dyn FnOnce() + Send>,
+        ) -> anyhow::Result<()> {
+            assert_eq!(priority, self.expected_priority);
+            if let Some(delayed) = &self.delayed_start {
+                delayed.send(body).unwrap();
+                return Ok(());
+            }
+            std::thread::Builder::new().name(name).spawn(body)?;
+            Ok(())
+        }
+        fn increase_timer_resolution(&self) -> Option<ParkGuard> {
+            use std::sync::atomic::Ordering::SeqCst;
+            self.timer_resolution_acquires.fetch_add(1, SeqCst);
+            let releases = self.timer_resolution_releases.clone();
+            Some(ParkGuard::new(std::mem::DropGuard::new(
+                releases,
+                |releases| {
+                    releases.fetch_add(1, SeqCst);
+                },
+            )))
         }
     }
 
     #[test]
+    fn idle_polls_forward_timeout_and_budget_on_every_wake() {
+        let dispatcher = Arc::new(SmokeDispatcher::default());
+        let idle = Arc::new(parking_lot::Mutex::new(None));
+        let session = ForegroundSession::new(dispatcher, {
+            let idle = idle.clone();
+            move |dispatch| {
+                assert!(idle.lock().replace(dispatch).is_none());
+            }
+        });
+        let foreground = session.executor();
+        let timeout = Some(Duration::from_millis(100));
+        let (tx, rx) = oneshot::channel();
+        let executor = foreground.clone();
+        let task = foreground.spawn_when_idle(timeout, async move {
+            rx.await.unwrap();
+            executor.idle_time_remaining()
+        });
+        let poll = || {
+            let dispatch = idle.lock().take().unwrap();
+            assert_eq!(dispatch, LocalDispatch::WhenIdle { timeout });
+            assert!(session.turn_kind(TurnKind::Idle));
+        };
+        poll();
+        assert!(!task.is_ready());
+        tx.send(()).unwrap();
+        poll();
+        assert_eq!(
+            futures::executor::block_on(task),
+            Some(Duration::from_millis(5))
+        );
+    }
+
+    #[test]
+    fn high_priority_reaches_the_platform_and_pins_local_work() {
+        let session = ForegroundSession::new(
+            Arc::new(SmokeDispatcher {
+                expected_priority: ThreadPriority::High,
+                ..Default::default()
+            }),
+            |_| {},
+        );
+        let foreground = session.executor();
+        let task = foreground
+            .background_executor()
+            .spawn_dedicated_with_priority(ThreadPriority::High, |local| async move {
+                let thread = std::thread::current().id();
+                let child = local.spawn(async { std::thread::current().id() }).await;
+                let idle = local
+                    .spawn_when_idle(None, async { std::thread::current().id() })
+                    .await;
+                assert_eq!(idle, thread);
+                (thread, child)
+            });
+        let (thread, child) = futures::executor::block_on(task);
+        assert_ne!(thread, std::thread::current().id());
+        assert_eq!(child, thread);
+    }
+
+    #[test]
+    fn spawn_blocking_uses_a_separate_pool() {
+        let session = ForegroundSession::new(Arc::new(SmokeDispatcher::default()), |_| {});
+        let background = session.executor().background_executor();
+        let task = background.spawn_blocking(|| (std::thread::current().id(), 42));
+        let (worker, result) = futures::executor::block_on(task);
+        assert_ne!(worker, std::thread::current().id());
+        assert_eq!(result, 42);
+    }
+
+    #[test]
+    fn platform_executors_share_scheduler() {
+        let session = ForegroundSession::new(Arc::new(SmokeDispatcher::default()), |_| {});
+        let foreground = session.executor();
+        let background = foreground.background_executor();
+        assert!(Arc::ptr_eq(
+            foreground.as_ref().scheduler(),
+            background.as_ref().scheduler(),
+        ));
+    }
+
+    #[test]
     fn dedicated_executor_tasks_share_one_thread() {
-        let background =
-            BackgroundExecutor::new(Arc::new(PlatformScheduler::new(Arc::new(SmokeDispatcher))));
-        let dedicated = gpui_scheduler::DedicatedExecutor::new(&background);
+        let session = ForegroundSession::new(Arc::new(SmokeDispatcher::default()), |_| {});
+        let dedicated = session
+            .executor()
+            .background_executor()
+            .dedicated_executor();
 
         let first = dedicated.spawn(async { std::thread::current().id() });
         let second = dedicated.spawn(async { std::thread::current().id() });
@@ -252,9 +393,89 @@ mod tests {
     }
 
     #[test]
+    fn dropping_a_dedicated_executor_cancels_parked_work_on_the_worker() {
+        let background = background_executor(ThreadPriority::Normal);
+        let dedicated = background.dedicated().executor();
+        let (notify, dropped) = std::sync::mpsc::channel();
+        let (_wake, woken) = futures::channel::oneshot::channel::<()>();
+        let parked = dedicated.spawn(async move {
+            let _guard = std::mem::DropGuard::new(notify, |tx| {
+                let _ = tx.send(std::thread::current().id());
+            });
+            woken.await.ok();
+        });
+        parked.detach();
+        let worker =
+            futures::executor::block_on(dedicated.spawn(async { std::thread::current().id() }));
+        drop(dedicated);
+        assert_eq!(
+            dropped.recv_timeout(Duration::from_secs(2)).unwrap(),
+            worker
+        );
+    }
+
+    #[test]
+    fn dropping_a_dedicated_executor_cancels_the_queue_behind_an_active_poll() {
+        let background = background_executor(ThreadPriority::Normal);
+        let dedicated = background.dedicated().executor();
+        let (entered, started) = std::sync::mpsc::channel();
+        let (release, gate) = std::sync::mpsc::channel();
+        let active = dedicated.spawn(async move {
+            entered.send(()).unwrap();
+            gate.recv().unwrap();
+        });
+        started.recv().unwrap();
+        let queued = dedicated.spawn(async { 42 });
+        drop(dedicated);
+        release.send(()).unwrap();
+        // The active poll finishes, but its task was already cancelled.
+        assert_eq!(futures::executor::block_on(active.fallible()), None);
+        assert_eq!(futures::executor::block_on(queued.fallible()), None);
+    }
+
+    fn delayed_worker() -> (
+        BackgroundExecutor,
+        std::sync::mpsc::Receiver<Box<dyn FnOnce() + Send>>,
+    ) {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let dispatcher = Arc::new(SmokeDispatcher {
+            delayed_start: Some(sender),
+            ..Default::default()
+        });
+        let background = BackgroundExecutor::new(Arc::new(PlatformScheduler::new(dispatcher)));
+        (background, receiver)
+    }
+
+    #[test]
+    fn discarded_worker_start_cancels_the_submitted_task() {
+        use futures::FutureExt;
+        let (background, receiver) = delayed_worker();
+        let task = background.spawn_dedicated(|_| async { 42 });
+        assert!(!task.is_ready());
+        drop(receiver.try_recv().unwrap());
+        assert_eq!(task.fallible().now_or_never(), Some(None));
+    }
+
+    #[test]
+    fn cancelling_before_worker_start_skips_the_local_future_factory() {
+        let (background, receiver) = delayed_worker();
+        let (called, calls) = std::sync::mpsc::channel();
+        let task = background.spawn_dedicated(move |_| {
+            called.send(()).unwrap();
+            async {}
+        });
+        let start = receiver.try_recv().unwrap();
+        drop(task);
+        start();
+        assert_eq!(
+            calls.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        );
+    }
+
+    #[test]
     fn spawn_dedicated_runs_on_a_real_separate_thread() {
-        let background =
-            BackgroundExecutor::new(Arc::new(PlatformScheduler::new(Arc::new(SmokeDispatcher))));
+        let background = background_executor(ThreadPriority::Normal);
         let task = background.spawn_dedicated(|_executor| async move {
             let thread_id_before = std::thread::current().id();
             futures::future::ready(()).await;
@@ -273,14 +494,27 @@ mod tests {
 
     #[test]
     fn dedicated_builder_names_the_thread() {
-        let background =
-            BackgroundExecutor::new(Arc::new(PlatformScheduler::new(Arc::new(SmokeDispatcher))));
+        let background = background_executor(ThreadPriority::Normal);
         let task = background
             .dedicated()
             .name("named-dedicated")
             .spawn(|_executor| async move { std::thread::current().name().map(str::to_owned) });
         let name = futures::executor::block_on(task);
         assert_eq!(name.as_deref(), Some("named-dedicated"));
+    }
+
+    #[test]
+    fn dedicated_builder_executor_uses_configured_name_and_priority() {
+        let background = background_executor(ThreadPriority::UserInteractive);
+        let dedicated = background
+            .dedicated()
+            .name("named-executor")
+            .priority(ThreadPriority::UserInteractive)
+            .executor();
+        let name = futures::executor::block_on(
+            dedicated.spawn(async { std::thread::current().name().map(str::to_owned) }),
+        );
+        assert_eq!(name.as_deref(), Some("named-executor"));
     }
 
     #[test]
@@ -291,8 +525,7 @@ mod tests {
         use std::cell::RefCell;
         use std::rc::Rc;
 
-        let background =
-            BackgroundExecutor::new(Arc::new(PlatformScheduler::new(Arc::new(SmokeDispatcher))));
+        let background = background_executor(ThreadPriority::Normal);
         let task = background.spawn_dedicated(|_executor| async move {
             let state = Rc::new(RefCell::new(0_i32));
             for _ in 0..3 {
@@ -305,12 +538,40 @@ mod tests {
     }
 
     #[test]
+    fn cancelling_parked_non_send_root_drops_it_on_the_worker() {
+        let background = background_executor(ThreadPriority::Normal);
+        let (wake, wait) = oneshot::channel::<()>();
+        let (parked, started) = std::sync::mpsc::channel();
+        let (notify, dropped) = std::sync::mpsc::channel();
+        let root = background.spawn_dedicated(move |local| async move {
+            let guard = std::rc::Rc::new(std::mem::DropGuard::new(notify, |tx| {
+                let _ = tx.send(std::thread::current().id());
+            }));
+            // This child can only run once the root has returned Pending.
+            local
+                .spawn(async move {
+                    parked.send(std::thread::current().id()).unwrap();
+                })
+                .detach();
+            let _ = wait.await;
+            drop(guard);
+        });
+        let worker = started.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_ne!(worker, std::thread::current().id());
+        drop(root);
+        assert_eq!(
+            dropped.recv_timeout(Duration::from_secs(2)).unwrap(),
+            worker
+        );
+        drop(wake);
+    }
+
+    #[test]
     fn spawn_dedicated_dropping_task_cancels_future() {
         use parking_lot::Mutex;
         use std::sync::mpsc;
 
-        let background =
-            BackgroundExecutor::new(Arc::new(PlatformScheduler::new(Arc::new(SmokeDispatcher))));
+        let background = background_executor(ThreadPriority::Normal);
 
         let (started_tx, started_rx) = mpsc::channel::<()>();
         let (after_park_tx, after_park_rx) = mpsc::channel::<()>();
@@ -372,8 +633,7 @@ mod tests {
             }
         }
 
-        let background =
-            BackgroundExecutor::new(Arc::new(PlatformScheduler::new(Arc::new(SmokeDispatcher))));
+        let background = background_executor(ThreadPriority::Normal);
         let (started_tx, started_rx) = mpsc::channel::<std::thread::ThreadId>();
         let (drop_tx, drop_rx) = mpsc::channel::<std::thread::ThreadId>();
 
@@ -417,8 +677,7 @@ mod tests {
     fn spawn_dedicated_detached_child_outlives_root() {
         use std::sync::mpsc;
 
-        let background =
-            BackgroundExecutor::new(Arc::new(PlatformScheduler::new(Arc::new(SmokeDispatcher))));
+        let background = background_executor(ThreadPriority::Normal);
 
         // `gate_rx` lets the detached child park until the test explicitly
         // releases it — after we've already observed the root completing.
@@ -467,6 +726,125 @@ mod tests {
             child_thread_id,
             std::thread::current().id(),
             "detached child ran on the test thread instead of the dedicated thread"
+        );
+    }
+
+    #[test]
+    fn timed_blocking_acquires_timer_resolution_only_when_parking() {
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let dispatcher = Arc::new(SmokeDispatcher::default());
+        let session = ForegroundSession::new(dispatcher.clone(), |_| {});
+        let foreground = session.executor();
+
+        assert_eq!(
+            foreground
+                .block_with_timeout(Duration::from_secs(1), async { 7 })
+                .ok(),
+            Some(7),
+        );
+        assert_eq!(dispatcher.timer_resolution_acquires.load(SeqCst), 0);
+
+        assert!(
+            foreground
+                .block_with_timeout(Duration::from_millis(2), futures::future::pending::<()>())
+                .is_err()
+        );
+        assert_eq!(dispatcher.timer_resolution_acquires.load(SeqCst), 1);
+        assert_eq!(dispatcher.timer_resolution_releases.load(SeqCst), 1);
+    }
+
+    #[test]
+    fn default_dispatcher_has_no_timed_park_guard() {
+        struct DefaultDispatcher;
+
+        impl PlatformDispatcher for DefaultDispatcher {
+            fn is_main_thread(&self) -> bool {
+                true
+            }
+            fn dispatch(&self, _runnable: RunnableVariant, _priority: Priority) {}
+            fn dispatch_after(&self, _duration: Duration, _runnable: RunnableVariant) {}
+            fn spawn_dedicated_thread(
+                &self,
+                _name: String,
+                _priority: ThreadPriority,
+                _body: Box<dyn FnOnce() + Send>,
+            ) -> anyhow::Result<()> {
+                Ok(())
+            }
+        }
+
+        let scheduler = PlatformScheduler::new(Arc::new(DefaultDispatcher));
+        assert!(scheduler.prepare_timed_park().is_none());
+    }
+
+    #[cfg(feature = "profiler")]
+    #[test]
+    fn foreground_session_emits_idle_boundaries_only_when_inbox_drains() {
+        use crate::profiler::ActionTiming;
+        use crate::profiler::journal::{
+            ForegroundJournalEntry, IntervalBoundary, install_test_foreground_journal,
+            record_action, test_executor,
+        };
+
+        let (executor, clock) = test_executor();
+        let (journal, _guard) = install_test_foreground_journal(64, 4, executor);
+        let mut collector = journal.collector();
+
+        let unpolled = ForegroundSession::new(Arc::new(SmokeDispatcher::default()), |_| {});
+        for _ in 0..3 {
+            unpolled.executor().spawn(async {}).detach();
+        }
+        drop(unpolled);
+
+        let active = ForegroundSession::new(Arc::new(SmokeDispatcher::default()), |_| {});
+        let record_work = move || {
+            let start = clock.now();
+            clock.advance(Duration::from_millis(5));
+            record_action(ActionTiming {
+                name: "test",
+                start,
+                end: clock.now(),
+            });
+        };
+
+        let first_work = record_work.clone();
+        active
+            .executor()
+            .spawn(async move {
+                first_work();
+            })
+            .detach();
+        let send_executor = active.executor().to_send();
+        active
+            .executor()
+            .spawn(async move {
+                // Dropping the last `SendForegroundExecutor` handle inside a turn must not
+                // keep `end_turn` from observing zero pending turns and emitting
+                // `IntervalBoundary::Idle`.
+                drop(send_executor);
+                record_work();
+            })
+            .detach();
+
+        assert!(active.turn());
+        let after_first = collector.collect_unseen().entries;
+        assert!(
+            !after_first.iter().any(|entry| matches!(
+                entry,
+                ForegroundJournalEntry::Boundary(IntervalBoundary::Idle { .. })
+            )),
+            "queued second turn must suppress Idle boundary after first turn, got {after_first:?}"
+        );
+
+        assert!(active.turn());
+        let after_second = collector.collect_unseen().entries;
+        assert!(
+            after_second.iter().any(|entry| matches!(
+                entry,
+                ForegroundJournalEntry::Boundary(IntervalBoundary::Idle { .. })
+            )),
+            "expected an Idle boundary once the active session's inbox is empty, got {after_second:?}"
         );
     }
 }

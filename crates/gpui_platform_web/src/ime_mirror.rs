@@ -597,12 +597,13 @@ impl ImeMirror {
                     .max(window_range.start);
             }
             let mut adjusted = None;
-            let text = window
+            let document_text = window
                 .with_input_handler(|handler| {
                     handler.text_for_range(window_range.clone(), &mut adjusted)
                 })
                 .flatten()
                 .unwrap_or_default();
+            let text = crate::line_endings::mirrored_text(document_text);
             let window_start = adjusted.unwrap_or(window_range).start;
 
             if *mirror.text.borrow() != text || mirror.editable().value() != text {
@@ -696,6 +697,7 @@ fn move_selection_within_window(
         })
         .flatten()
         .unwrap_or_default();
+    let document_text = crate::line_endings::mirrored_text(document_text);
     let document_text_length = document_text.encode_utf16().count();
     let window_at_right_boundary = document_text_length == stored_length
         || editable_range.is_some_and(|range| window_start + stored_length >= range.end);
@@ -800,7 +802,7 @@ fn is_consistent(
         })
         .flatten()
         .unwrap_or_default();
-    if document_text != stored_text {
+    if crate::line_endings::mirrored_text(document_text) != stored_text {
         return false;
     }
     if mirror.editable().value() != stored_text {

@@ -1,0 +1,1 @@
+gpui_platform_linux: Retry a failed Wayland frame as soon as the window is configured, and treat a lost or outdated surface as a failed frame, so a window recovers without waiting out the retry delay.
