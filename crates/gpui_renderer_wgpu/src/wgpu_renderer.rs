@@ -1866,6 +1866,7 @@ impl WgpuRendererCore {
         };
         if submit_commands(&resources.queue, encoder, self.adapter_info.backend) {
             observers.notify(resources, readable, scene, &surface_bind_groups);
+            observers.paint_overlays(resources, frame_view, self.target_format);
         }
         Ok(())
     }
