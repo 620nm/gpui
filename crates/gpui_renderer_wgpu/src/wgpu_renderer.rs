@@ -1,11 +1,11 @@
 mod frame_observer;
 
 use frame_observer::{FrameCopy, FrameObservers};
-pub use frame_observer::{WgpuFrameObserver, WgpuPresentedFrame};
+pub use frame_observer::{WgpuFrameObserver, WgpuPresentedFrame, WgpuPresentedSurfaces};
 
 use crate::{
     CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext, WgpuSurfaceProducer,
-    wgpu_surface::surface_target,
+    wgpu_surface::{submit_commands, surface_target},
 };
 use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
@@ -1864,10 +1864,8 @@ impl WgpuRendererCore {
             Some(copy) => copy.finish(resources, &mut encoder, frame_view, depth_view),
             None => frame_view.texture(),
         };
-        let submitted = resources.queue.submit([encoder.finish()]);
-        // Browser WebGPU never returns submission indices, even on success.
-        if submitted.is_some() || self.adapter_info.backend == wgpu::Backend::BrowserWebGpu {
-            observers.notify(resources, readable);
+        if submit_commands(&resources.queue, encoder, self.adapter_info.backend) {
+            observers.notify(resources, readable, scene, &surface_bind_groups);
         }
         Ok(())
     }
@@ -1918,10 +1916,16 @@ impl WgpuRendererCore {
                 });
             }
             let params_buffer = &resources.surface_params[index];
-            let bound = producer.produce(&resources.device, &resources.queue, &target, |texture| {
-                let bind_group = resources.surface_bind_group(params_buffer, &texture.view);
-                (bind_group, texture.format.has_srgb_suffix())
-            });
+            let bound = producer.produce(
+                &resources.device,
+                &resources.queue,
+                self.adapter_info.backend,
+                &target,
+                |texture| {
+                    let bind_group = resources.surface_bind_group(params_buffer, &texture.view);
+                    (bind_group, texture.format.has_srgb_suffix())
+                },
+            );
             let Some((bind_group, is_srgb)) = bound else {
                 bind_groups.push(None);
                 continue;

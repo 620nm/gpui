@@ -100,6 +100,7 @@ impl WgpuSurfaceProducer {
         &self,
         device: &Arc<wgpu::Device>,
         queue: &Arc<wgpu::Queue>,
+        backend: wgpu::Backend,
         target: &SurfaceTarget,
         bind: impl FnOnce(&WgpuSurfaceTexture) -> T,
     ) -> Option<T> {
@@ -149,7 +150,7 @@ impl WgpuSurfaceProducer {
         };
         // Submitted alone: a submission with any invalid command buffer is
         // rejected whole, which would take other surfaces' work down with it.
-        queue.submit(std::iter::once(encoder.finish()));
+        let submitted = submit_commands(queue, encoder, backend);
         let results = scopes
             .into_iter()
             .rev()
@@ -169,11 +170,21 @@ impl WgpuSurfaceProducer {
 
         let failures = state.consecutive_failures;
         state.collect_errors();
-        if state.consecutive_failures > failures {
+        if !submitted || state.consecutive_failures > failures {
             return None;
         }
         binding
     }
+}
+
+/// Submit the producer or composition commands. Only browser WebGPU omits
+/// the submission index on success. Its validation errors arrive later.
+pub(crate) fn submit_commands(
+    queue: &wgpu::Queue,
+    encoder: wgpu::CommandEncoder,
+    backend: wgpu::Backend,
+) -> bool {
+    queue.submit([encoder.finish()]).is_some() || backend == wgpu::Backend::BrowserWebGpu
 }
 
 /// Why GPUI cannot sample `texture` through its surfaces bind group layout,

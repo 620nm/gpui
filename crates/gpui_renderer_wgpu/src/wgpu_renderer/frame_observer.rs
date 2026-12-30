@@ -1,7 +1,9 @@
 //! Observe the submitted window without retaining a swapchain texture past present.
 
 use super::{SurfaceParams, WgpuRendererCore, WgpuResources, begin_color_pass};
-use gpui::{Bounds, ContentMask, CustomSurface, ScaledPixels, TransformationMatrix};
+use gpui::{
+    Bounds, ContentMask, CustomSurface, ScaledPixels, Scene, SurfaceSource, TransformationMatrix,
+};
 use smallvec::SmallVec;
 use std::sync::Arc;
 use wgpu::util::DeviceExt as _;
@@ -22,6 +24,33 @@ pub struct WgpuPresentedFrame<'a> {
 
 const _: () = assert!(size_of::<WgpuPresentedFrame>() <= 24);
 
+/// The custom producers bound for drawing in a single submitted composition.
+/// Later paints may cover their pixels. Browser WebGPU can still report errors
+/// asynchronously after the observer returns.
+#[derive(Clone, Copy)]
+pub struct WgpuPresentedSurfaces<'a> {
+    scene: &'a Scene,
+    bind_groups: &'a [Option<wgpu::BindGroup>],
+}
+
+const _: () = assert!(size_of::<WgpuPresentedSurfaces>() <= 24);
+
+impl WgpuPresentedSurfaces<'_> {
+    /// Returns true if any paint of this producer or a clone supplied a bound
+    /// texture. Fully clipped paints, rejected textures and skipped producers
+    /// have no binding. Only this call scans the frame's surface list.
+    pub fn contains(&self, producer: &CustomSurface) -> bool {
+        self.scene
+            .surfaces
+            .iter()
+            .zip(self.bind_groups)
+            .any(|(paint, binding)| {
+                binding.is_some()
+                    && matches!(&paint.source, SurfaceSource::Custom(source) if source == producer)
+            })
+    }
+}
+
 /// A transparent marker painted with [`gpui::surface`] or
 /// [`gpui::Window::paint_custom_surface`]. Each marker intersecting the viewport
 /// observes the entire frame, independent of its own paint order or size.
@@ -30,18 +59,18 @@ pub struct WgpuFrameObserver(Observation);
 enum Observation {
     Pixels {
         requested: Box<dyn Fn() -> bool>,
-        observe: Box<dyn Fn(WgpuPresentedFrame<'_>)>,
+        observe: Box<dyn Fn(WgpuPresentedFrame<'_>, WgpuPresentedSurfaces<'_>)>,
     },
-    Present(Box<dyn Fn()>),
+    Present(Box<dyn Fn(WgpuPresentedSurfaces<'_>)>),
 }
 
 impl WgpuFrameObserver {
     /// Check `requested` once after every surface producer has run. If true,
-    /// call `observe` after submitting the composition and before presenting.
+    /// call `observe(frame, surfaces)` after submitting and before presenting.
     /// A skipped or failed frame can leave a request pending for a later draw.
     pub fn new(
         requested: impl Fn() -> bool + 'static,
-        observe: impl Fn(WgpuPresentedFrame<'_>) + 'static,
+        observe: impl Fn(WgpuPresentedFrame<'_>, WgpuPresentedSurfaces<'_>) + 'static,
     ) -> CustomSurface {
         CustomSurface::new(Self(Observation::Pixels {
             requested: Box::new(requested),
@@ -49,9 +78,9 @@ impl WgpuFrameObserver {
         }))
     }
 
-    /// Notify on submission without requesting a readable window texture.
-    /// This reports submission for presentation, not GPU or compositor completion.
-    pub fn on_present(observe: impl Fn() + 'static) -> CustomSurface {
+    /// Report bound surfaces on submission without requesting a readable texture.
+    /// GPU execution and presentation may still be pending.
+    pub fn on_present(observe: impl Fn(WgpuPresentedSurfaces<'_>) + 'static) -> CustomSurface {
         CustomSurface::new(Self(Observation::Present(Box::new(observe))))
     }
 }
@@ -86,15 +115,25 @@ impl<'a> FrameObservers<'a> {
                 && target.usage().contains(wgpu::TextureUsages::COPY_SRC))
     }
 
-    pub(super) fn notify(&self, resources: &WgpuResources, texture: &wgpu::Texture) {
+    pub(super) fn notify(
+        &self,
+        resources: &WgpuResources,
+        texture: &wgpu::Texture,
+        scene: &Scene,
+        bind_groups: &[Option<wgpu::BindGroup>],
+    ) {
         for callback in &self.0 {
+            let surfaces = WgpuPresentedSurfaces { scene, bind_groups };
             match callback {
-                Observation::Present(observe) => observe(),
-                Observation::Pixels { observe, .. } => observe(WgpuPresentedFrame {
-                    device: &resources.device,
-                    queue: &resources.queue,
-                    texture,
-                }),
+                Observation::Present(observe) => observe(surfaces),
+                Observation::Pixels { observe, .. } => observe(
+                    WgpuPresentedFrame {
+                        device: &resources.device,
+                        queue: &resources.queue,
+                        texture,
+                    },
+                    surfaces,
+                ),
             }
         }
     }

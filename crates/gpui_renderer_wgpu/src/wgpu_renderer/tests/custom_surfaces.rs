@@ -402,7 +402,7 @@ fn frame_observer_copies_the_submitted_composition() -> anyhow::Result<()> {
         },
         {
             let copied = copied.clone();
-            move |frame| {
+            move |frame, _| {
                 assert!(copied.replace(Some(copy_presented_frame(frame))).is_none());
             }
         },
@@ -478,6 +478,65 @@ fn frame_observer_copies_the_submitted_composition() -> anyhow::Result<()> {
     renderer.check_gpu_errors()
 }
 
+/// Markers on either side of a producer see the bindings of this draw, even
+/// when the same scene is submitted again after clipping or a producer error.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn frame_observers_report_only_bound_surfaces_on_each_draw() -> anyhow::Result<()> {
+    use std::{cell::Cell, rc::Rc};
+
+    let mut renderer = WgpuHeadlessRenderer::new()?;
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let stable = cleared_surface(format, wgpu::Color::BLUE, SurfaceFrames::default());
+    let mut attempts = 0;
+    let producer = crate::WgpuSurfaceProducer::new(move |frame| {
+        attempts += 1;
+        let usage = match attempts {
+            // The view is sampleable but clearing it fails validation.
+            2 => wgpu::TextureUsages::TEXTURE_BINDING,
+            3 => return None,
+            _ => wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+        };
+        let view = create_surface_texture(frame.device, frame.size, format, usage)
+            .create_view(&Default::default());
+        clear_view(frame.encoder, &view, wgpu::Color::GREEN);
+        Some(crate::WgpuSurfaceTexture { view, format })
+    });
+    let before = Rc::new(Cell::new(None));
+    let after = Rc::new(Cell::new(None));
+    let record = |result: Rc<Cell<Option<bool>>>| {
+        let stable = stable.clone();
+        let producer = producer.clone();
+        move |surfaces: crate::WgpuPresentedSurfaces<'_>| {
+            assert!(surfaces.contains(&stable));
+            assert!(result.replace(Some(surfaces.contains(&producer))).is_none());
+        }
+    };
+    let pixels = crate::WgpuFrameObserver::new(|| true, {
+        let record = record(before.clone());
+        move |_, surfaces| record(surfaces)
+    });
+    let present = crate::WgpuFrameObserver::on_present(record(after.clone()));
+    let mut scene = Scene::default();
+    scene.insert_primitive(custom_surface(0.0, 16.0, 16.0, 1.0, pixels));
+    scene.insert_primitive(custom_surface(0.0, 8.0, 8.0, 1.0, stable));
+    scene.insert_primitive(custom_surface(8.0, 8.0, 8.0, 1.0, producer));
+    scene.insert_primitive(custom_surface(0.0, 16.0, 16.0, 1.0, present));
+    scene.finish();
+
+    // The narrow viewport clips the second producer without calling it.
+    for (width, bound) in [(16, true), (8, false), (16, false), (16, false), (16, true)] {
+        let image = renderer.render_scene_to_image(&scene, device_size(width, 8))?;
+        assert_eq!(before.take(), Some(bound));
+        assert_eq!(after.take(), Some(bound));
+        assert_pixel(&image, 4, 4, BLUE);
+        if width == 16 {
+            assert_pixel(&image, 12, 4, if bound { [0, 255, 0, 255] } else { BLACK });
+        }
+    }
+    renderer.check_gpu_errors()
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn frame_observer_quantizes_float_drawables_to_display_bytes() -> anyhow::Result<()> {
@@ -489,7 +548,7 @@ fn frame_observer_quantizes_float_drawables_to_display_bytes() -> anyhow::Result
     let copied = std::rc::Rc::new(std::cell::RefCell::new(None));
     let observer = crate::WgpuFrameObserver::new(|| true, {
         let copied = copied.clone();
-        move |frame| {
+        move |frame, _| {
             assert_eq!(frame.texture.format(), wgpu::TextureFormat::Rgba8Unorm);
             copied.replace(Some(copy_presented_frame(frame)));
         }
@@ -531,9 +590,9 @@ fn frame_observer_skips_unrequested_pixels_and_clipped_markers() -> anyhow::Resu
     let calls = std::rc::Rc::new(std::cell::Cell::new(0));
     let event = crate::WgpuFrameObserver::on_present({
         let calls = calls.clone();
-        move || calls.set(calls.get() + 1)
+        move |_| calls.set(calls.get() + 1)
     });
-    let idle = crate::WgpuFrameObserver::new(|| false, |_| panic!("unexpected readback"));
+    let idle = crate::WgpuFrameObserver::new(|| false, |_, _| panic!("unexpected readback"));
     let mut scene = Scene::default();
     scene.insert_primitive(custom_surface(0.0, 1.0, 1.0, 1.0, idle));
     scene.insert_primitive(custom_surface(1.0, 1.0, 1.0, 1.0, event.clone()));
@@ -787,9 +846,14 @@ fn custom_surface_producer_retries_on_a_new_device() -> anyhow::Result<()> {
     )
     .context("surface should be visible")?;
 
+    let backend = renderer.core.adapter_info.backend;
     for (device, queue) in devices {
         for _ in 0..5 {
-            assert!(producer.produce(device, queue, &target, |_| ()).is_none());
+            assert!(
+                producer
+                    .produce(device, queue, backend, &target, |_| ())
+                    .is_none()
+            );
         }
     }
     assert_eq!(calls.get(), 6);
