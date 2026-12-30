@@ -5,7 +5,7 @@ use gpui::{DevicePixels, GpuSpecs, RequestFrameOptions, Scene, Size, size};
 use gpui_renderer_wgpu::{GpuContext, WgpuAtlas, WgpuRenderer, WgpuSurfaceConfig};
 use objc2::rc::Retained;
 use objc2_quartz_core::{CAAutoresizingMask, CAMetalLayer};
-use std::sync::Arc;
+use std::rc::Rc;
 
 pub(super) type Context = GpuContext;
 
@@ -84,12 +84,18 @@ impl Renderer {
         self.gpu.update_transparency(transparent);
     }
 
-    pub(super) fn sprite_atlas(&self) -> &Arc<WgpuAtlas> {
+    pub(super) fn sprite_atlas(&self) -> &Rc<WgpuAtlas> {
         self.gpu.sprite_atlas()
     }
 
     pub(super) fn gpu_specs(&self) -> Option<GpuSpecs> {
-        self.gpu.gpu_specs()
+        let mut specs = self.gpu.gpu_specs()?;
+        // The backing layer uses the system Metal driver. Its version ships with macOS.
+        specs.driver_name = "Metal".into();
+        specs.driver_info = objc2_foundation::NSProcessInfo::processInfo()
+            .operatingSystemVersionString()
+            .to_string();
+        Some(specs)
     }
 
     pub(super) fn device_lost(&self) -> bool {
@@ -139,10 +145,14 @@ impl Renderer {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub(super) fn render_to_image(&mut self, scene: &Scene) -> Result<image::RgbaImage> {
+    pub(super) fn render_to_image(
+        &mut self,
+        scene: &Scene,
+        background: gpui::WindowBackgroundAppearance,
+    ) -> Result<gpui::BgraImage> {
         // Requesting a fresh frame does not replace the window's last scene.
         anyhow::ensure!(!self.capture_needs_redraw, "waiting for a fresh scene");
-        self.gpu.render_to_image(scene)
+        self.gpu.render_to_image(scene, background)
     }
 
     pub(super) fn destroy(&mut self) {
