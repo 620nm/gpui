@@ -347,6 +347,205 @@ fn headless_renderer_draws_custom_surface_in_order() -> anyhow::Result<()> {
     renderer.check_gpu_errors()
 }
 
+/// Submit a copy inside the observer so a callback before composition would
+/// capture stale pixels. Only the test's later read_image waits on the GPU.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn copy_presented_frame(frame: crate::WgpuPresentedFrame<'_>) -> HeadlessRenderTarget {
+    assert!(
+        frame
+            .texture
+            .usage()
+            .contains(wgpu::TextureUsages::COPY_SRC)
+    );
+    let size = frame.texture.size();
+    let texture = create_surface_texture(
+        frame.device,
+        device_size(size.width as i32, size.height as i32),
+        frame.texture.format(),
+        wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::COPY_DST
+            | wgpu::TextureUsages::RENDER_ATTACHMENT,
+    );
+    let mut encoder = frame.device.create_command_encoder(&Default::default());
+    encoder.copy_texture_to_texture(frame.texture.as_image_copy(), texture.as_image_copy(), size);
+    frame.queue.submit([encoder.finish()]);
+    let view = texture.create_view(&Default::default());
+    HeadlessRenderTarget { texture, view }
+}
+
+/// A marker before the producer sees its request and the quad above it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn frame_observer_copies_the_submitted_composition() -> anyhow::Result<()> {
+    use std::{cell::RefCell, rc::Rc};
+
+    let mut renderer = WgpuHeadlessRenderer::new()?;
+    let frames = SurfaceFrames::default();
+    let copied = Rc::new(RefCell::new(None));
+    let observer = crate::WgpuFrameObserver::new(
+        {
+            let frames = frames.clone();
+            move || !frames.borrow().is_empty()
+        },
+        {
+            let copied = copied.clone();
+            move |frame| {
+                assert!(copied.replace(Some(copy_presented_frame(frame))).is_none());
+            }
+        },
+    );
+    let mut scene = Scene::default();
+    scene.insert_primitive(custom_surface(0.0, 1.0, 1.0, 1.0, observer));
+    scene.insert_primitive(custom_surface(
+        0.0,
+        24.0,
+        24.0,
+        1.0,
+        cleared_surface(
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            SURFACE_GREEN,
+            frames.clone(),
+        ),
+    ));
+    scene.insert_primitive(solid_quad(8.0, 4.0, 10.0, 6.0, gpui::blue()));
+    scene.finish();
+
+    let size = device_size(29, 21);
+    let image = renderer.render_scene_to_image(&scene, size)?;
+    let direct = copied.take().expect("marker received the headless frame");
+    assert_eq!(direct.read_image(&renderer.core)?, image);
+    assert_pixel(&image, 2, 8, [0, 128, 0, 255]);
+    assert_pixel(&image, 14, 8, BLUE);
+    assert_pixel(&image, 14, 16, [0, 128, 0, 255]);
+    assert!(renderer.core.frame_copy.is_none());
+    assert_eq!(renderer.core.resources.surface_params.len(), 1);
+
+    // As on WebGL, the display can be rendered into but cannot be copied.
+    // Sample it separately to compare the displayed and observed pixels.
+    for size in [size, device_size(37, 25)] {
+        frames.borrow_mut().clear();
+        let device = &renderer.core.resources.device;
+        let display = create_surface_texture(
+            device,
+            size,
+            renderer.core.target_format,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        )
+        .create_view(&Default::default());
+        let clear = wgpu::Color {
+            r: 0.25,
+            g: 0.125,
+            b: 0.0,
+            a: 0.5,
+        };
+        renderer
+            .core
+            .render_frame(&scene, &display, size, clear, None)?;
+        let observed = copied
+            .take()
+            .expect("marker received the intermediate frame");
+        let observed = observed.read_image(&renderer.core)?;
+        assert_eq!(
+            observed.dimensions(),
+            (display.texture().width(), display.texture().height())
+        );
+        assert_pixel(&observed, 14, 8, BLUE);
+        assert_pixel(&observed, 14, 16, [0, 128, 0, 255]);
+        assert_pixel(&observed, 26, 8, [64, 32, 0, 128]);
+
+        let device = &renderer.core.resources.device;
+        let displayed = HeadlessRenderTarget::new(&renderer.core, size)?;
+        let mut encoder = device.create_command_encoder(&Default::default());
+        wgpu::util::TextureBlitter::new(device, renderer.core.target_format).copy(
+            device,
+            &mut encoder,
+            &display,
+            &displayed.view,
+        );
+        renderer.core.resources.queue.submit([encoder.finish()]);
+        assert_eq!(displayed.read_image(&renderer.core)?, observed);
+    }
+    renderer.check_gpu_errors()
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn frame_observer_quantizes_float_drawables_to_display_bytes() -> anyhow::Result<()> {
+    let mut renderer = WgpuHeadlessRenderer::new()?;
+    let format = wgpu::TextureFormat::Rgba16Float;
+    renderer
+        .core
+        .rebuild_pipelines(format, wgpu::CompositeAlphaMode::PreMultiplied);
+    let copied = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let observer = crate::WgpuFrameObserver::new(|| true, {
+        let copied = copied.clone();
+        move |frame| {
+            assert_eq!(frame.texture.format(), wgpu::TextureFormat::Rgba8Unorm);
+            copied.replace(Some(copy_presented_frame(frame)));
+        }
+    });
+    let mut scene = Scene::default();
+    scene.insert_primitive(custom_surface(0.0, 1.0, 1.0, 1.0, observer));
+    scene.finish();
+    let size = device_size(13, 7);
+    let display = create_surface_texture(
+        &renderer.core.resources.device,
+        size,
+        format,
+        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+    )
+    .create_view(&Default::default());
+    let clear = wgpu::Color {
+        r: 0.25,
+        g: 0.125,
+        b: 0.0,
+        a: 0.5,
+    };
+    renderer
+        .core
+        .render_frame(&scene, &display, size, clear, None)?;
+    let observed = copied.take().expect("marker received the converted frame");
+    assert_pixel(
+        &observed.read_image(&renderer.core)?,
+        8,
+        3,
+        [64, 32, 0, 128],
+    );
+    renderer.check_gpu_errors()
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn frame_observer_skips_unrequested_pixels_and_clipped_markers() -> anyhow::Result<()> {
+    let mut renderer = WgpuHeadlessRenderer::new()?;
+    let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+    let event = crate::WgpuFrameObserver::on_present({
+        let calls = calls.clone();
+        move || calls.set(calls.get() + 1)
+    });
+    let idle = crate::WgpuFrameObserver::new(|| false, |_| panic!("unexpected readback"));
+    let mut scene = Scene::default();
+    scene.insert_primitive(custom_surface(0.0, 1.0, 1.0, 1.0, idle));
+    scene.insert_primitive(custom_surface(1.0, 1.0, 1.0, 1.0, event.clone()));
+    scene.insert_primitive(custom_surface(32.0, 1.0, 1.0, 1.0, event));
+    scene.finish();
+    let size = device_size(21, 13);
+    let display = create_surface_texture(
+        &renderer.core.resources.device,
+        size,
+        renderer.core.target_format,
+        wgpu::TextureUsages::RENDER_ATTACHMENT,
+    )
+    .create_view(&Default::default());
+    renderer
+        .core
+        .render_frame(&scene, &display, size, wgpu::Color::BLACK, None)?;
+    assert_eq!(calls.get(), 1);
+    assert!(renderer.core.frame_copy.is_none());
+    assert!(renderer.core.resources.surface_params.is_empty());
+    renderer.check_gpu_errors()
+}
+
 /// A surface's texels are premultiplied: a half-transparent green texel at
 /// half opacity covers a quarter of what is under it, for sRGB and non-sRGB
 /// views and for both of the target's alpha modes.

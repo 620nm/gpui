@@ -63,6 +63,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 - gpui_platform_linux: Request the Wayland password purpose and hidden-text and sensitive-data hints for secret text fields.
 - gpui_platform_web: Expose the canvas accessibility tree and supported actions to screen readers through an “Enable accessibility” button.
 - gpui_renderer_wgpu: Draw custom GPU textures in paint order using `gpui::surface` or `Window::paint_custom_surface` with a `WgpuSurfaceProducer`. Metal and DirectX skip custom sources.
+- gpui_renderer_wgpu: Paint a `WgpuFrameObserver` with `gpui::surface` to copy a completed window frame before presentation or receive a submission notification without copying pixels.
 - gpui: Expose `Window::with_element_transformation` and `Transformation::into_matrix` for custom elements.
 - gpui: Add `Styled::transform` to rotate, scale and translate elements and their hitboxes after layout.
 - gpui_platform: Enable `macos-wgpu` to use wgpu for macOS windows and headless rendering, including custom GPU surfaces painted with `Window::paint_custom_surface`. The default Metal renderer remains required for embedded native views and Core Video pixel buffers.
