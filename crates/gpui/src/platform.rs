@@ -1363,8 +1363,8 @@ pub enum DrawOutcome {
     /// The scene was submitted for presentation.
     Presented,
     /// Presentation could not proceed yet (for example, no swapchain drawable
-    /// was ready). GPUI keeps the built scene pending and retries on a later
-    /// frame request.
+    /// was ready). [`PlatformWindow::retry_deferred_draw`] decides whether
+    /// GPUI should request another frame for this scene.
     Deferred,
 }
 
@@ -1477,8 +1477,22 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn on_appearance_changed(&self, callback: Box<dyn FnMut()>);
 
     fn draw(&self, scene: &Scene) -> DrawOutcome;
+    /// Whether GPUI should schedule a retry after [`DrawOutcome::Deferred`].
+    /// Return false to wait for new demand, such as a resize or redraw.
+    fn retry_deferred_draw(&self) -> bool {
+        true
+    }
     fn schedule_frame(&self) {}
     fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas>;
+    /// Only windows opened by [`HeadlessWindows`] accept an offscreen renderer.
+    /// Its atlas must back [`Self::sprite_atlas`] before this returns.
+    #[cfg(any(test, feature = "headless-renderer"))]
+    fn set_headless_renderer(
+        &mut self,
+        _renderer: Box<dyn PlatformHeadlessRenderer>,
+    ) -> Result<()> {
+        anyhow::bail!("only headless windows accept an offscreen renderer")
+    }
     fn is_subpixel_rendering_supported(&self) -> bool;
     fn gpu_specs(&self) -> Option<GpuSpecs>;
 

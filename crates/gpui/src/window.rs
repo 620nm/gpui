@@ -3263,6 +3263,27 @@ impl Window {
         self.platform_window.insets()
     }
 
+    /// Attaches or replaces a renderer on a window opened by [`crate::HeadlessWindows`].
+    /// The next frame repaints into its atlas and submits offscreen without a readback.
+    /// Returns an error during a draw or on a window with a native or simulated backend.
+    #[cfg(any(test, feature = "headless-renderer"))]
+    pub fn set_headless_renderer(
+        &mut self,
+        renderer: Box<dyn crate::PlatformHeadlessRenderer>,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            self.invalidator.not_drawing(),
+            "cannot change the headless renderer during a draw"
+        );
+        self.platform_window.set_headless_renderer(renderer)?;
+        self.sprite_atlas = self.platform_window.sprite_atlas();
+        // Tiles and cached paint records refer to textures owned by the previous atlas.
+        self.glyph_cache.clear();
+        self.image_atlas_cache = WindowImageAtlasCache::new(MAX_INACTIVE_IMAGE_ATLAS_BYTES);
+        self.invalidate_for_refresh();
+        Ok(())
+    }
+
     /// Renders the current frame's scene to a texture and returns the pixel data as a BGRA image.
     /// This does not present the frame to screen - useful for visual testing where we want
     /// to capture what would be rendered without displaying it or requiring the window to be visible.
@@ -4288,7 +4309,8 @@ impl Window {
                     self.handle.id,
                     self.window_profiler.now(),
                 );
-                self.needs_present.set(true);
+                self.needs_present
+                    .set(self.platform_window.retry_deferred_draw());
             }
         }
         outcome

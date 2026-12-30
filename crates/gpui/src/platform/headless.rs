@@ -1,8 +1,8 @@
-//! Windows for platforms that run without a display server or GPU.
+//! Windows for platforms that run without a display server.
 //!
-//! Layout, text shaping and entity plumbing run normally, `draw` discards the scene, and the
-//! sprite atlas hands out tiles without uploading pixels. A timer stands in for the compositor's
-//! frame callbacks. This lets command-line tools drive real `Window`-based code paths.
+//! Layout and text shaping run normally. Until an application attaches a renderer, draws
+//! discard the scene and the atlas hands out tiles without uploading pixels. A timer stands
+//! in for the compositor's frame callbacks.
 
 use crate::{
     Bounds, Capslock, DispatchEventResult, DisplayId, DrawOutcome, ForegroundExecutor,
@@ -55,7 +55,7 @@ impl HeadlessWindows {
         Box::new(HeadlessWindow {
             foreground_executor: self.foreground_executor.clone(),
             appearance,
-            sprite_atlas: Rc::new(HeadlessAtlas::default()),
+            target: HeadlessTarget::Layout(Rc::new(HeadlessAtlas::default())),
             state: Rc::new(RefCell::new(HeadlessWindowState {
                 window_bounds: params.window_bounds,
                 title: params
@@ -65,6 +65,7 @@ impl HeadlessWindows {
                     .unwrap_or_default(),
                 input_handler: None,
                 frame_scheduled: false,
+                resize_pending: false,
                 last_frame: None,
                 on_request_frame: None,
                 on_resize: None,
@@ -78,9 +79,26 @@ impl HeadlessWindows {
 struct HeadlessWindow {
     foreground_executor: ForegroundExecutor,
     appearance: WindowAppearance,
-    sprite_atlas: Rc<HeadlessAtlas>,
+    target: HeadlessTarget,
     state: Rc<RefCell<HeadlessWindowState>>,
     _lease: Rc<()>,
+}
+
+enum HeadlessTarget {
+    Layout(Rc<HeadlessAtlas>),
+    #[cfg(any(test, feature = "headless-renderer"))]
+    Offscreen {
+        renderer: RefCell<Box<dyn crate::PlatformHeadlessRenderer>>,
+        retry: std::cell::Cell<OffscreenRetry>,
+    },
+}
+
+#[cfg(any(test, feature = "headless-renderer"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OffscreenRetry {
+    Ready,
+    Queued,
+    WaitingForDemand,
 }
 
 struct HeadlessWindowState {
@@ -88,6 +106,7 @@ struct HeadlessWindowState {
     title: String,
     input_handler: Option<PlatformInputHandler>,
     frame_scheduled: bool,
+    resize_pending: bool,
     last_frame: Option<Instant>,
     on_request_frame: Option<Box<dyn FnMut(RequestFrameOptions)>>,
     on_resize: Option<Box<dyn FnMut(Size<Pixels>, f32)>>,
@@ -166,12 +185,17 @@ impl HeadlessWindow {
     }
 
     fn report_resize(&self) {
+        self.state.borrow_mut().resize_pending = true;
         let state = Rc::downgrade(&self.state);
         let scale_factor = self.scale_factor();
         self.foreground_executor
             .spawn(async move {
                 if let Some(state) = state.upgrade() {
-                    let size = state.borrow().window_bounds.get_bounds().size;
+                    let size = {
+                        let mut state = state.borrow_mut();
+                        state.resize_pending = false;
+                        state.window_bounds.get_bounds().size
+                    };
                     with_callback(
                         &state,
                         |state| &mut state.on_resize,
@@ -285,7 +309,7 @@ impl PlatformWindow for HeadlessWindow {
     }
 
     fn visibility(&self) -> WindowVisibility {
-        // `draw` discards every scene.
+        // Even an offscreen draw has no visible window.
         WindowVisibility::Hidden
     }
 
@@ -372,12 +396,61 @@ impl PlatformWindow for HeadlessWindow {
 
     fn on_appearance_changed(&self, _callback: Box<dyn FnMut()>) {}
 
+    #[cfg(any(test, feature = "headless-renderer"))]
+    fn set_headless_renderer(
+        &mut self,
+        renderer: Box<dyn crate::PlatformHeadlessRenderer>,
+    ) -> anyhow::Result<()> {
+        self.target = HeadlessTarget::Offscreen {
+            renderer: RefCell::new(renderer),
+            retry: std::cell::Cell::new(OffscreenRetry::Ready),
+        };
+        Ok(())
+    }
+
     fn draw(&self, _scene: &Scene) -> DrawOutcome {
-        DrawOutcome::Presented
+        match &self.target {
+            HeadlessTarget::Layout(_) => DrawOutcome::Presented,
+            #[cfg(any(test, feature = "headless-renderer"))]
+            HeadlessTarget::Offscreen { renderer, retry } => {
+                // Bounds change immediately, but layout follows the resize notification.
+                if self.state.borrow().resize_pending {
+                    retry.set(OffscreenRetry::Ready);
+                    return DrawOutcome::Deferred;
+                }
+                let size = self.content_size().to_device_pixels(self.scale_factor());
+                if let Err(error) = renderer.borrow_mut().render_scene(_scene, size) {
+                    // Retry a transient failure once. Log only the first error in a streak.
+                    retry.set(match retry.get() {
+                        OffscreenRetry::Ready => {
+                            log::error!("failed to render headless window: {error:#}");
+                            OffscreenRetry::Queued
+                        }
+                        OffscreenRetry::Queued => OffscreenRetry::WaitingForDemand,
+                        OffscreenRetry::WaitingForDemand => OffscreenRetry::Queued,
+                    });
+                    return DrawOutcome::Deferred;
+                }
+                retry.set(OffscreenRetry::Ready);
+                DrawOutcome::Presented
+            }
+        }
+    }
+
+    fn retry_deferred_draw(&self) -> bool {
+        match &self.target {
+            HeadlessTarget::Layout(_) => false,
+            #[cfg(any(test, feature = "headless-renderer"))]
+            HeadlessTarget::Offscreen { retry, .. } => retry.get() == OffscreenRetry::Queued,
+        }
     }
 
     fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas> {
-        self.sprite_atlas.clone()
+        match &self.target {
+            HeadlessTarget::Layout(atlas) => atlas.clone(),
+            #[cfg(any(test, feature = "headless-renderer"))]
+            HeadlessTarget::Offscreen { renderer, .. } => renderer.borrow().sprite_atlas(),
+        }
     }
 
     fn is_subpixel_rendering_supported(&self) -> bool {
@@ -508,6 +581,10 @@ mod tests {
     #[crate::test]
     fn frames_are_coalesced_paced_and_stop_when_idle(cx: &mut TestAppContext) {
         let window = open(&headless_windows(cx), WindowBounds::default());
+        let atlas = window.sprite_atlas();
+        assert_eq!(window.visibility(), WindowVisibility::Hidden);
+        assert_eq!(window.draw(&Scene::default()), DrawOutcome::Presented);
+        assert!(Rc::ptr_eq(&atlas, &window.sprite_atlas()));
         let frames = Rc::new(Cell::new(0));
         window.on_request_frame(Box::new({
             let frames = frames.clone();
