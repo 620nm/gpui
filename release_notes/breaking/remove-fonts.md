@@ -1,0 +1,1 @@
+gpui: Use `TextSystem::remove_fonts` to unload added families and restore platform fonts. Custom text backends must implement `PlatformTextSystem::remove_fonts` and keep previously issued font IDs safe to use.

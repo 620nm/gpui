@@ -9,7 +9,10 @@ struct SubpixelSpriteFragmentOutput {
 
 @fragment
 fn fs_subpixel_sprite(input: MonoSpriteVarying) -> SubpixelSpriteFragmentOutput {
-    var sample = textureSample(t_sprite, s_sprite, input.tile_position).rgb;
+    // A sprite drawn bigger than its tile, or rotated, samples past its outermost texel centers.
+    let tile_position = clamp(
+        input.tile_position, input.tile_texel_centers.xy, input.tile_texel_centers.zw);
+    var sample = textureSample(t_sprite, s_sprite, tile_position).rgb;
     if (gamma_params.is_bgr != 0u) {
         sample = sample.bgr;
     }
@@ -20,15 +23,7 @@ fn fs_subpixel_sprite(input: MonoSpriteVarying) -> SubpixelSpriteFragmentOutput 
         return SubpixelSpriteFragmentOutput(vec4<f32>(0.0), vec4<f32>(0.0));
     }
 
-    var mask_alpha = 1.0;
-    if ((input.sprite_id & SIMPLE_PRIMITIVE_FLAG) == 0u) {
-        let sprite = load_mono_sprite(input.sprite_id);
-        mask_alpha = content_mask_alpha(input.position.xy, sprite.content_mask);
-        if (is_transformed(sprite.transformation)
-            && has_rounded_corners(sprite.local_content_mask.corner_radii)) {
-            mask_alpha *= content_mask_alpha_transformed(input.position.xy, sprite.local_content_mask, sprite.transformation);
-        }
-    }
+    let mask_alpha = mono_sprite_mask_alpha(input);
 
     var out = SubpixelSpriteFragmentOutput();
     out.foreground = vec4<f32>(input.color.rgb, 1.0);
