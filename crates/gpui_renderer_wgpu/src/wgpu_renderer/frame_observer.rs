@@ -56,12 +56,16 @@ impl WgpuPresentedSurfaces<'_> {
 /// observes the entire frame, independent of its own paint order or size.
 pub struct WgpuFrameObserver(Observation);
 
+type OverlayPaint =
+    dyn Fn(&Arc<wgpu::Device>, &Arc<wgpu::Queue>, &wgpu::TextureView, wgpu::TextureFormat);
+
 enum Observation {
     Pixels {
         requested: Box<dyn Fn() -> bool>,
         observe: Box<dyn Fn(WgpuPresentedFrame<'_>, WgpuPresentedSurfaces<'_>)>,
     },
     Present(Box<dyn Fn(WgpuPresentedSurfaces<'_>)>),
+    Overlay(Box<OverlayPaint>),
 }
 
 impl WgpuFrameObserver {
@@ -78,6 +82,16 @@ impl WgpuFrameObserver {
         }))
     }
 
+    /// Draw over the destination after every pixel observer has submitted its
+    /// copies. Submit a load-preserving render pass before returning. Only
+    /// render attachment usage is guaranteed. Never retain the drawable.
+    pub fn after_frame(
+        paint: impl Fn(&Arc<wgpu::Device>, &Arc<wgpu::Queue>, &wgpu::TextureView, wgpu::TextureFormat)
+        + 'static,
+    ) -> CustomSurface {
+        CustomSurface::new(Self(Observation::Overlay(Box::new(paint))))
+    }
+
     /// Report bound surfaces on submission without requesting a readable texture.
     /// GPU execution and presentation may still be pending.
     pub fn on_present(observe: impl Fn(WgpuPresentedSurfaces<'_>) + 'static) -> CustomSurface {
@@ -87,10 +101,11 @@ impl WgpuFrameObserver {
 
 /// Borrow callbacks from this scene only. A producer can request a capture
 /// even when its marker came first, so defer filtering until all have run.
+/// A receipt, capture and display overlay fit inline together.
 #[derive(Default)]
-pub(super) struct FrameObservers<'a>(SmallVec<[&'a Observation; 2]>);
+pub(super) struct FrameObservers<'a>(SmallVec<[&'a Observation; 3]>);
 
-const _: () = assert!(size_of::<FrameObservers>() <= 32);
+const _: () = assert!(size_of::<FrameObservers>() <= 40);
 
 impl<'a> FrameObservers<'a> {
     pub(super) fn collect(&mut self, custom: &'a CustomSurface) {
@@ -103,7 +118,7 @@ impl<'a> FrameObservers<'a> {
     pub(super) fn needs_intermediate(&mut self, target: &wgpu::Texture) -> bool {
         let mut pixels = false;
         self.0.retain(|callback| match callback {
-            Observation::Present(_) => true,
+            Observation::Present(_) | Observation::Overlay(_) => true,
             Observation::Pixels { requested, .. } => {
                 let active = requested();
                 pixels |= active;
@@ -113,6 +128,22 @@ impl<'a> FrameObservers<'a> {
         pixels
             && !(is_rgba8_or_bgra8(target.format())
                 && target.usage().contains(wgpu::TextureUsages::COPY_SRC))
+    }
+
+    pub(super) fn paint_overlays(
+        &self,
+        resources: &WgpuResources,
+        destination: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+    ) {
+        for callback in &self.0 {
+            match callback {
+                Observation::Overlay(paint) => {
+                    paint(&resources.device, &resources.queue, destination, format)
+                }
+                Observation::Present(_) | Observation::Pixels { .. } => {}
+            }
+        }
     }
 
     pub(super) fn notify(
@@ -125,6 +156,7 @@ impl<'a> FrameObservers<'a> {
         for callback in &self.0 {
             let surfaces = WgpuPresentedSurfaces { scene, bind_groups };
             match callback {
+                Observation::Overlay(_) => {}
                 Observation::Present(observe) => observe(surfaces),
                 Observation::Pixels { observe, .. } => observe(
                     WgpuPresentedFrame {

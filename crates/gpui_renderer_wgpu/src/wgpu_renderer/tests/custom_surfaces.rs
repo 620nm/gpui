@@ -963,3 +963,6 @@ fn custom_surface_preserves_pixels_and_filters_only_when_scaled() -> anyhow::Res
     assert_pixel(&image, 5, 0, [128, 0, 128, 255]);
     renderer.check_gpu_errors()
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod overlay;
