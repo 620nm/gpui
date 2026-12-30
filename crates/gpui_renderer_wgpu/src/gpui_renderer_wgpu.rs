@@ -13,6 +13,7 @@ pub use wgpu_context::*;
 #[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
 pub use wgpu_renderer::WgpuHeadlessRenderer;
 pub use wgpu_renderer::{
-    GpuContext, WgpuFrameObserver, WgpuPresentedFrame, WgpuRenderer, WgpuSurfaceConfig,
+    GpuContext, WgpuFrameObserver, WgpuPresentedFrame, WgpuPresentedSurfaces, WgpuRenderer,
+    WgpuSurfaceConfig,
 };
 pub use wgpu_surface::{WgpuSurfaceFrame, WgpuSurfaceProducer, WgpuSurfaceTexture};
