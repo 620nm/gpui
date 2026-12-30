@@ -1,0 +1,1 @@
+gpui_platform: Enable `macos-wgpu` to use wgpu for macOS windows and headless rendering, including custom GPU surfaces painted with `Window::paint_custom_surface`. The default Metal renderer remains required for embedded native views and Core Video pixel buffers.
