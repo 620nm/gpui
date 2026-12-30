@@ -14,6 +14,7 @@ use crate::{
 use smallvec::SmallVec;
 use std::{
     borrow::Cow,
+    cmp,
     collections::VecDeque,
     fmt::Debug,
     iter::Peekable,
