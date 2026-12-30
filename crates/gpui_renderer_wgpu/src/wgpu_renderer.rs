@@ -1,3 +1,8 @@
+mod frame_observer;
+
+use frame_observer::{FrameCopy, FrameObservers};
+pub use frame_observer::{WgpuFrameObserver, WgpuPresentedFrame};
+
 use crate::{
     CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext, WgpuSurfaceProducer,
     wgpu_surface::surface_target,
@@ -271,6 +276,37 @@ struct WgpuResources {
     surface_params: Vec<wgpu::Buffer>,
 }
 
+impl WgpuResources {
+    fn surface_bind_group(
+        &self,
+        params: &wgpu::Buffer,
+        view: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("surface_bind_group"),
+            layout: &self.bind_group_layouts.surfaces,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: params.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(&self.atlas_sampler),
+                },
+            ],
+        })
+    }
+}
+
 struct CachedTextureBindGroup {
     texture_generation: u64,
     bind_group: wgpu::BindGroup,
@@ -290,8 +326,9 @@ struct WgpuRendererCore {
     transient_attachments: bool,
     adapter_info: wgpu::AdapterInfo,
     depth_texture: Option<DepthTexture>,
-    /// The format the pipelines draw into, for creating offscreen render targets.
-    #[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
+    /// Lazily allocated for observed frames on render-only swapchains.
+    frame_copy: Option<Box<FrameCopy>>,
+    /// The attachment format used by the pipelines, including offscreen draws.
     target_format: wgpu::TextureFormat,
     max_texture_size: u32,
 }
@@ -633,8 +670,17 @@ impl WgpuRenderer {
             );
         }
 
+        // Reconfiguring a live surface for a copy can wait on the GPU. Metal
+        // keeps its framebuffer-only optimization by blitting on demand.
+        let mut usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
+        if frame_observer::is_rgba8_or_bgra8(formats.texture)
+            && surface_caps.usages.contains(wgpu::TextureUsages::COPY_SRC)
+            && adapter.get_info().backend != wgpu::Backend::Metal
+        {
+            usage |= wgpu::TextureUsages::COPY_SRC;
+        }
         let surface_config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            usage,
             format: formats.texture,
             color_space,
             width: clamped_width.max(1),
@@ -1339,8 +1385,9 @@ impl WgpuRenderer {
                 self.failed_frame_count
             );
 
-            // A late error can come from an invalid depth texture whose size still matches.
+            // A late error can come from an invalid attachment whose size still matches.
             core.depth_texture = None;
+            core.frame_copy = None;
 
             // TBD. Does retrying more actually help?
             if self.failed_frame_count > 10 {
@@ -1542,7 +1589,7 @@ impl WgpuRendererCore {
             transient_attachments: context.supports_transient_attachments(),
             adapter_info: context.adapter.get_info(),
             depth_texture: None,
-            #[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
+            frame_copy: None,
             target_format,
             max_texture_size,
         }
@@ -1557,10 +1604,7 @@ impl WgpuRendererCore {
         surface_format: wgpu::TextureFormat,
         alpha_mode: wgpu::CompositeAlphaMode,
     ) {
-        #[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
-        {
-            self.target_format = surface_format;
-        }
+        self.target_format = surface_format;
         self.resources.pipelines = Self::create_pipelines(
             &self.resources.device,
             &self.resources.bind_group_layouts,
@@ -1661,7 +1705,14 @@ impl WgpuRendererCore {
         );
         self.prepare_texture_bind_groups(scene);
         self.ensure_depth_texture(size)?;
-        let surface_bind_groups = self.produce_surfaces(scene, size);
+        let mut observers = FrameObservers::default();
+        let surface_bind_groups = self.produce_surfaces(scene, size, &mut observers);
+        let frame_copy = if observers.needs_intermediate(frame_view.texture()) {
+            self.ensure_frame_copy(frame_view.texture().size());
+            self.frame_copy.as_deref()
+        } else {
+            None
+        };
         let depth_view = &self
             .depth_texture
             .as_ref()
@@ -1680,30 +1731,16 @@ impl WgpuRendererCore {
                 });
 
         {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("main_pass"),
-                timestamp_writes: queries
+            let mut pass = begin_color_pass(
+                &mut encoder,
+                "main_pass",
+                frame_copy.map_or(frame_view, |copy| &copy.view),
+                depth_view,
+                clear_color,
+                queries
                     .as_deref_mut()
                     .and_then(|queries| queries.timestamp_writes()),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: frame_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(clear_color),
-                        store: wgpu::StoreOp::Store,
-                    },
-                    depth_slice: None,
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: depth_view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(0.0),
-                        store: wgpu::StoreOp::Discard,
-                    }),
-                    stencil_ops: None,
-                }),
-                ..Default::default()
-            });
+            );
             if let Some(queries) = queries.as_deref_mut() {
                 queries.pass_began(&mut pass);
             }
@@ -1822,23 +1859,32 @@ impl WgpuRendererCore {
             }
         }
 
-        self.resources()
-            .queue
-            .submit(std::iter::once(encoder.finish()));
+        let resources = self.resources();
+        let readable = match frame_copy {
+            Some(copy) => copy.finish(resources, &mut encoder, frame_view, depth_view),
+            None => frame_view.texture(),
+        };
+        let submitted = resources.queue.submit([encoder.finish()]);
+        // Browser WebGPU never returns submission indices, even on success.
+        if submitted.is_some() || self.adapter_info.backend == wgpu::Backend::BrowserWebGpu {
+            observers.notify(resources, readable);
+        }
         Ok(())
     }
 
     /// Asks each visible custom surface's producer for a texture of its visible
     /// part, submitting the producer's commands ahead of the frame; one bind
     /// group per surface that is drawn.
-    fn produce_surfaces(
+    fn produce_surfaces<'scene>(
         &mut self,
-        scene: &Scene,
+        scene: &'scene Scene,
         viewport_size: Size<DevicePixels>,
+        observers: &mut FrameObservers<'scene>,
     ) -> Vec<Option<wgpu::BindGroup>> {
         let resources = &mut self.resources;
         let mut bind_groups = Vec::with_capacity(scene.surfaces.len());
-        for (index, surface) in scene.surfaces.iter().enumerate() {
+        let mut producer_count = 0;
+        for surface in &scene.surfaces {
             let custom = match &surface.source {
                 gpui::SurfaceSource::Custom(custom) => custom,
                 #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -1847,16 +1893,20 @@ impl WgpuRendererCore {
                     continue;
                 }
             };
-            let Some(producer) = custom.downcast_ref::<WgpuSurfaceProducer>() else {
-                bind_groups.push(None);
-                continue;
-            };
             let Some(target) =
                 surface_target(surface.bounds, surface.content_mask.bounds, viewport_size)
             else {
                 bind_groups.push(None);
                 continue;
             };
+            let Some(producer) = custom.downcast_ref::<WgpuSurfaceProducer>() else {
+                observers.collect(custom);
+                bind_groups.push(None);
+                continue;
+            };
+            // Markers have no shader parameters, even if painted before a producer.
+            let index = producer_count;
+            producer_count += 1;
             if resources.surface_params.len() <= index {
                 resources.surface_params.resize_with(index + 1, || {
                     resources.device.create_buffer(&wgpu::BufferDescriptor {
@@ -1869,30 +1919,7 @@ impl WgpuRendererCore {
             }
             let params_buffer = &resources.surface_params[index];
             let bound = producer.produce(&resources.device, &resources.queue, &target, |texture| {
-                let bind_group = resources
-                    .device
-                    .create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("surface_bind_group"),
-                        layout: &resources.bind_group_layouts.surfaces,
-                        entries: &[
-                            wgpu::BindGroupEntry {
-                                binding: 0,
-                                resource: params_buffer.as_entire_binding(),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 1,
-                                resource: wgpu::BindingResource::TextureView(&texture.view),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 2,
-                                resource: wgpu::BindingResource::TextureView(&texture.view),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 3,
-                                resource: wgpu::BindingResource::Sampler(&resources.atlas_sampler),
-                            },
-                        ],
-                    });
+                let bind_group = resources.surface_bind_group(params_buffer, &texture.view);
                 (bind_group, texture.format.has_srgb_suffix())
             });
             let Some((bind_group, is_srgb)) = bound else {
@@ -1932,6 +1959,7 @@ impl WgpuRendererCore {
         // Failed allocations still return a handle with the requested size. Caching
         // it would break every subsequent frame at this size.
         self.depth_texture = None;
+        self.frame_copy = None;
         let device = &self.resources().device;
         let mut scopes = [
             wgpu::ErrorFilter::Validation,
@@ -2517,6 +2545,9 @@ impl WgpuRenderer {
         if alpha_mode_changed {
             core.rebuild_pipelines(SurfaceFormats::of(&self.surface_config).view, alpha_mode);
         }
+        // COPY_SRC belongs to the previous surface's capabilities. A replacement
+        // can always use the render-only path, including during context recovery.
+        self.surface_config.usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
         surface.configure(&core.resources.device, &self.surface_config);
         self.state = RendererState::Ready { surface, core };
 
@@ -3171,6 +3202,38 @@ trait FrameQueries {
 
     /// Called right before each of the frame's render passes ends.
     fn pass_ending(&mut self, pass: &mut wgpu::RenderPass<'_>);
+}
+
+fn begin_color_pass<'a>(
+    encoder: &'a mut wgpu::CommandEncoder,
+    label: &str,
+    view: &wgpu::TextureView,
+    depth_view: &wgpu::TextureView,
+    clear_color: wgpu::Color,
+    timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
+) -> wgpu::RenderPass<'a> {
+    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some(label),
+        timestamp_writes,
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Clear(clear_color),
+                store: wgpu::StoreOp::Store,
+            },
+            depth_slice: None,
+        })],
+        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+            view: depth_view,
+            depth_ops: Some(wgpu::Operations {
+                load: wgpu::LoadOp::Clear(0.0),
+                store: wgpu::StoreOp::Discard,
+            }),
+            stencil_ops: None,
+        }),
+        ..Default::default()
+    })
 }
 
 fn instance_range(range: Range<usize>) -> Range<u32> {
