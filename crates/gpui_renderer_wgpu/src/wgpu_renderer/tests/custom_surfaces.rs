@@ -235,23 +235,27 @@ fn paths_and_surfaces_respect_rotated_clips() -> anyhow::Result<()> {
         if !uses_texture_instance_data && context.uses_texture_instance_data() {
             continue;
         }
-        let mut cx = gpui::HeadlessAppContext::with_platform(
-            std::sync::Arc::new(crate::CosmicTextSystem::new_without_system_fonts(
-                "sans-serif",
-            )),
-            std::sync::Arc::new(()),
-            move || {
+        let mut cx = gpui::TestAppContext::builder()
+            .with_text_system(std::sync::Arc::new(
+                crate::CosmicTextSystem::new_without_system_fonts("sans-serif"),
+            ))
+            .with_renderer_factory(move || {
                 Ok(Some(Box::new(WgpuHeadlessRenderer::from_context(
                     context.clone(),
                     target_format,
                     uses_texture_instance_data,
                 ))))
-            },
-        );
-        let window = cx.open_window(size(px(384.), px(64.)), |_, cx| cx.new(|_| ClippedContent))?;
+            })
+            .build();
+        let window =
+            cx.open_headless_window(size(px(384.), px(64.)), |_, cx| cx.new(|_| ClippedContent))?;
+        let platform_window = cx
+            .platform()
+            .window(window.into())
+            .expect("test window is open");
         for scale in [1., 1.25, 2.] {
-            cx.simulate_window_scale_factor_change(window.into(), scale);
-            cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))?;
+            platform_window.simulate_scale_factor_change(scale);
+            cx.update_window(window.into(), |_, window, cx| window.draw(cx))?;
             let image = cx.capture_screenshot(window.into())?;
             let check = |x: u32, y: u32, color| {
                 assert_pixel(
@@ -281,7 +285,7 @@ fn paths_and_surfaces_respect_rotated_clips() -> anyhow::Result<()> {
             if scale == 1. {
                 // The right edge, bottom edge and corner run through pixel centers.
                 let edges = |x: u32| {
-                    [(16, 8), (8, 16), (16, 16)].map(|(dx, y)| image.get_pixel(x + dx, y).0)
+                    [(16, 8), (8, 16), (16, 16)].map(|(dx, y)| rgba_pixel(&image, x + dx, y))
                 };
                 assert_eq!(edges(64), [RED; 3]);
                 assert_eq!(edges(0), edges(64));
@@ -383,7 +387,7 @@ fn headless_renderer_blends_translucent_custom_surfaces() -> anyhow::Result<()> 
 
             let image = renderer.render_scene_to_image(&scene, device_size(64, 32))?;
             assert_pixel(&image, 8, 16, RED);
-            let actual = image.get_pixel(32, 16).0;
+            let actual = rgba_pixel(&image, 32, 16);
             assert!(
                 actual
                     .iter()
@@ -680,8 +684,8 @@ fn custom_surface_preserves_pixels_and_filters_only_when_scaled() -> anyhow::Res
     scene.finish();
 
     let image = renderer.render_scene_to_image(&scene, device_size(7, 1))?;
-    assert_eq!(image.get_pixel(1, 0).0, RED);
-    assert_eq!(image.get_pixel(2, 0).0, BLUE);
+    assert_eq!(rgba_pixel(&image, 1, 0), RED);
+    assert_eq!(rgba_pixel(&image, 2, 0), BLUE);
     assert_pixel(&image, 5, 0, [128, 0, 128, 255]);
     renderer.check_gpu_errors()
 }

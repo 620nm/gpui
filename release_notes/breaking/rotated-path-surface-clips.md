@@ -1,0 +1,1 @@
+gpui: Paths and surfaces now respect rotated and non-uniformly scaled clips. For untransformed `PathPaint`, `PaintSurface` and Metal `SurfaceBounds` literals, set `transformation` to `TransformationMatrix::unit()` and `local_content_mask` to `ContentMask::default()`.

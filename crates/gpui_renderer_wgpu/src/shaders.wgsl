@@ -117,9 +117,22 @@ struct Corners {
     bottom_left: f32,
 }
 
+fn corners_to_vec4(corners: Corners) -> vec4<f32> {
+    return vec4<f32>(corners.top_left, corners.top_right, corners.bottom_right,
+        corners.bottom_left);
+}
+
+fn vec4_to_corners(corners: vec4<f32>) -> Corners {
+    return Corners(corners.x, corners.y, corners.z, corners.w);
+}
+
 struct ContentMask {
     bounds: Bounds,
     corner_radii: Corners,
+}
+
+fn unpack_content_mask(bounds: vec4<f32>, radii: vec4<f32>) -> ContentMask {
+    return ContentMask(Bounds(bounds.xy, bounds.zw), vec4_to_corners(radii));
 }
 
 struct Edges {
@@ -176,6 +189,10 @@ struct AtlasTile {
 struct TransformationMatrix {
     rotation_scale: mat2x2<f32>,
     translation: vec2<f32>,
+}
+
+fn unpack_transformation(rows: vec4<f32>, translation: vec2<f32>) -> TransformationMatrix {
+    return TransformationMatrix(mat2x2<f32>(rows.xy, rows.zw), translation);
 }
 
 fn to_device_position_impl(position: vec2<f32>) -> vec4<f32> {
@@ -588,35 +605,21 @@ fn background_color(prepared: PreparedBackground, background: Background, bounds
         case 1u: {
             // -90 degrees to match the CSS gradient angle.
             let radians = (background.gradient_angle_or_pattern_height % 360.0 - 90.0)
-                * M_PI_F / 180.0;
-            var direction = vec2<f32>(cos(radians), sin(radians));
-
-            // Expand the short side to be the same as the long side
-            if (bounds.size.x > bounds.size.y) {
-                direction.y *= bounds.size.y / bounds.size.x;
-            } else {
-                direction.x *= bounds.size.x / bounds.size.y;
-            }
-
-            let extent = select(bounds.size.y, bounds.size.x, abs(direction.x) > abs(direction.y));
-            let direction_length = length(direction);
-            let span = background.colors[1].percentage - background.colors[0].percentage;
-            // The half-extent term is exactly half of `extent`, so the
-            // position-independent part reduces to this.
-            let offset = 0.5 - background.colors[0].percentage;
-
-            // t = dot(position - center, gradient.xy) + gradient.z
-            var gradient = vec3<f32>(0.0);
-            if (direction_length != 0.0 && extent != 0.0) {
-                if (span == 0.0) {
-                    const STEP: f32 = 1e30;
-                    gradient = vec3<f32>(direction / (direction_length * extent) * STEP, offset * STEP);
+                * (M_PI_F / 180.0);
+            let direction = vec2<f32>(cos(radians), sin(radians));
+            let extent = dot(abs(direction), bounds.size);
+            var t = 0.0;
+            if (extent > 0.0) {
+                let center = bounds.origin + bounds.size * 0.5;
+                let progress = 0.5 + dot(position - center, direction) / extent;
+                let start = background.colors[0].percentage;
+                let end = background.colors[1].percentage;
+                if (end > start) {
+                    t = saturate((progress - start) / (end - start));
                 } else {
-                    gradient = vec3<f32>(direction / (direction_length * extent * span), offset / span);
+                    t = step(start, progress);
                 }
             }
-            let center = bounds.origin + bounds.size * 0.5;
-            let t = saturate(dot(position - center, gradient.xy) + gradient.z);
             color = mix(prepared.color0, prepared.color1, t);
             if (background.color_space == 1u) {
                 color = linear_to_srgba(oklab_to_linear_srgb(color));
@@ -702,11 +705,26 @@ fn is_opaque_rectangle(quad: Quad) -> bool {
 struct QuadVarying {
     @builtin(position) position: vec4<f32>,
     @location(0) @interpolate(flat) border_color: vec4<f32>,
-    @location(1) @interpolate(flat) quad_id: u32,
+    @location(1) @interpolate(flat) mask_bounds: vec4<f32>,
     // Inter-stage values can't be structs, so `PreparedBackground` is flattened.
     @location(2) @interpolate(flat) background_color0: vec4<f32>,
     @location(3) @interpolate(flat) background_color1: vec4<f32>,
     @location(4) @interpolate(flat) background_tag: u32,
+    // What the fragment stage needs of the instance, so that it doesn't read the
+    // instance again for every pixel: where instances travel in a texture, that is a
+    // dozen texel fetches a pixel, the costliest thing a frame does on a mobile GPU.
+    @location(5) @interpolate(flat) bounds: vec4<f32>,
+    @location(6) @interpolate(flat) corner_radii: vec4<f32>,
+    @location(7) @interpolate(flat) border_widths: vec4<f32>,
+    // The gradient angle or pattern height, and the two color stops' percentages.
+    @location(8) @interpolate(flat) background_params: vec3<f32>,
+    // The background's color space, the border style and the simple-quad flag.
+    @location(9) @interpolate(flat) styles: vec3<u32>,
+    @location(10) @interpolate(flat) mask_radii: vec4<f32>,
+    @location(11) @interpolate(flat) local_mask_bounds: vec4<f32>,
+    @location(12) @interpolate(flat) local_mask_radii: vec4<f32>,
+    @location(13) @interpolate(flat) rotation_scale: vec4<f32>,
+    @location(14) @interpolate(flat) translation: vec2<f32>,
 }
 
 @vertex
@@ -737,21 +755,47 @@ fn vs_quad(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) insta
         && quad.background.tag == 0u
         && !transformed
         && !has_rounded_corners(quad.content_mask.corner_radii);
-    out.quad_id = instance_id | select(0u, SIMPLE_PRIMITIVE_FLAG, simple);
     let background = prepare_background(quad.background);
     out.background_color0 = background.color0;
     out.background_color1 = background.color1;
     out.background_tag = background.tag;
+    out.bounds = vec4<f32>(quad.bounds.origin, quad.bounds.size);
+    out.corner_radii = corners_to_vec4(quad.corner_radii);
+    out.border_widths = vec4<f32>(quad.border_widths.top, quad.border_widths.right,
+        quad.border_widths.bottom, quad.border_widths.left);
+    out.background_params = vec3<f32>(quad.background.gradient_angle_or_pattern_height,
+        quad.background.colors[0].percentage, quad.background.colors[1].percentage);
+    out.styles = vec3<u32>(quad.background.color_space, quad.border_style, select(0u, 1u, simple));
+    out.mask_bounds = vec4<f32>(quad.content_mask.bounds.origin, quad.content_mask.bounds.size);
+    out.mask_radii = corners_to_vec4(quad.content_mask.corner_radii);
+    out.local_mask_bounds = vec4<f32>(quad.local_content_mask.bounds.origin, quad.local_content_mask.bounds.size);
+    out.local_mask_radii = corners_to_vec4(quad.local_content_mask.corner_radii);
+    out.rotation_scale = vec4<f32>(quad.transformation.rotation_scale[0],
+        quad.transformation.rotation_scale[1]);
+    out.translation = quad.transformation.translation;
     return out;
 }
 
 @fragment
 fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
-    if ((input.quad_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
+    if (input.styles.z != 0u) {
         return blend_color(input.background_color0, 1.0);
     }
 
-    let quad = load_quad(input.quad_id);
+    var quad: Quad;
+    quad.bounds = Bounds(input.bounds.xy, input.bounds.zw);
+    quad.corner_radii = vec4_to_corners(input.corner_radii);
+    quad.border_widths = Edges(input.border_widths.x, input.border_widths.y,
+        input.border_widths.z, input.border_widths.w);
+    quad.border_style = input.styles.y;
+    quad.background.tag = input.background_tag;
+    quad.background.color_space = input.styles.x;
+    quad.background.gradient_angle_or_pattern_height = input.background_params.x;
+    quad.background.colors[0].percentage = input.background_params.y;
+    quad.background.colors[1].percentage = input.background_params.z;
+    quad.content_mask = unpack_content_mask(input.mask_bounds, input.mask_radii);
+    quad.local_content_mask = unpack_content_mask(input.local_mask_bounds, input.local_mask_radii);
+    quad.transformation = unpack_transformation(input.rotation_scale, input.translation);
 
     // Distances are measured in the quad's own space, where a device pixel spans
     // `1.0 / pixel_scale` units.
@@ -1192,11 +1236,25 @@ struct Shadow {
 struct ShadowVarying {
     @builtin(position) position: vec4<f32>,
     @location(0) @interpolate(flat) color: vec4<f32>,
-    @location(1) @interpolate(flat) shadow_id: u32,
+    @location(1) @interpolate(flat) mask_bounds: vec4<f32>,
     @location(2) @interpolate(flat) blur_shape: vec4<f32>,
     @location(3) @interpolate(flat) blur_r1: vec4<f32>,
     @location(4) @interpolate(flat) blur_exponent: vec4<f32>,
     @location(5) @interpolate(flat) blur_scale: vec4<f32>,
+    // What the fragment stage needs of the instance, so that it doesn't read the
+    // instance again for every pixel: where instances travel in a texture, that is a
+    // dozen texel fetches a pixel, the costliest thing a frame does on a mobile GPU.
+    @location(6) @interpolate(flat) bounds: vec4<f32>,
+    @location(7) @interpolate(flat) corner_radii: vec4<f32>,
+    @location(8) @interpolate(flat) shape_bounds: vec4<f32>,
+    @location(9) @interpolate(flat) shape_corner_radii: vec4<f32>,
+    // Share a location to stay within the WebGL limit of 15 varyings.
+    // Blur radius, inset flag, then the two translation components.
+    @location(10) @interpolate(flat) blur_and_translation: vec4<f32>,
+    @location(11) @interpolate(flat) mask_radii: vec4<f32>,
+    @location(12) @interpolate(flat) local_mask_bounds: vec4<f32>,
+    @location(13) @interpolate(flat) local_mask_radii: vec4<f32>,
+    @location(14) @interpolate(flat) rotation_scale: vec4<f32>,
 }
 
 struct PreparedBlurredRoundedRect {
@@ -1277,19 +1335,39 @@ fn vs_shadow(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) ins
         out.position = to_device_position_impl(clipped.position);
     }
     out.color = hsla_to_rgba(shadow.color);
-    out.shadow_id = instance_id;
     let blur = prepare_blurred_rounded_rect(shadow.shape_bounds.size, shadow.shape_corner_radii,
                                             shadow.blur_radius);
     out.blur_shape = blur.shape;
     out.blur_r1 = blur.r1;
     out.blur_exponent = blur.exponent;
     out.blur_scale = blur.scale;
+    out.bounds = vec4<f32>(shadow.bounds.origin, shadow.bounds.size);
+    out.corner_radii = corners_to_vec4(shadow.corner_radii);
+    out.shape_bounds = vec4<f32>(shadow.shape_bounds.origin, shadow.shape_bounds.size);
+    out.shape_corner_radii = corners_to_vec4(shadow.shape_corner_radii);
+    out.blur_and_translation = vec4<f32>(shadow.blur_radius, f32(shadow.inset),
+        shadow.transformation.translation);
+    out.mask_bounds = vec4<f32>(shadow.content_mask.bounds.origin, shadow.content_mask.bounds.size);
+    out.mask_radii = corners_to_vec4(shadow.content_mask.corner_radii);
+    out.local_mask_bounds = vec4<f32>(shadow.local_content_mask.bounds.origin, shadow.local_content_mask.bounds.size);
+    out.local_mask_radii = corners_to_vec4(shadow.local_content_mask.corner_radii);
+    out.rotation_scale = vec4<f32>(shadow.transformation.rotation_scale[0],
+        shadow.transformation.rotation_scale[1]);
     return out;
 }
 
 @fragment
 fn fs_shadow(input: ShadowVarying) -> @location(0) vec4<f32> {
-    let shadow = load_shadow(input.shadow_id);
+    var shadow: Shadow;
+    shadow.blur_radius = input.blur_and_translation.x;
+    shadow.inset = u32(input.blur_and_translation.y);
+    shadow.bounds = Bounds(input.bounds.xy, input.bounds.zw);
+    shadow.corner_radii = vec4_to_corners(input.corner_radii);
+    shadow.shape_bounds = Bounds(input.shape_bounds.xy, input.shape_bounds.zw);
+    shadow.shape_corner_radii = vec4_to_corners(input.shape_corner_radii);
+    shadow.content_mask = unpack_content_mask(input.mask_bounds, input.mask_radii);
+    shadow.local_content_mask = unpack_content_mask(input.local_mask_bounds, input.local_mask_radii);
+    shadow.transformation = unpack_transformation(input.rotation_scale, input.blur_and_translation.zw);
 
     // Distances are measured in the shadow's own space, where a device pixel spans
     // `1.0 / pixel_scale` units.
@@ -1534,7 +1612,7 @@ fn fs_path_tile(input: PathTileVarying) -> @location(0) vec4<f32> {
 
 struct Underline {
     order: u32,
-    pad: u32,
+    wave_thickness: f32,
     bounds: Bounds,
     content_mask: ContentMask,
     color: Hsla,
@@ -1549,6 +1627,19 @@ struct UnderlineVarying {
     @builtin(position) position: vec4<f32>,
     @location(0) @interpolate(flat) color: vec4<f32>,
     @location(1) @interpolate(flat) underline_id: u32,
+    // What the fragment stage needs of the instance, so that it doesn't read the
+    // instance again for every pixel: where instances travel in a texture, that is a
+    // dozen texel fetches a pixel, the costliest thing a frame does on a mobile GPU.
+    @location(2) @interpolate(flat) bounds: vec4<f32>,
+    // The thickness, and the wave's thickness in device pixels.
+    @location(3) @interpolate(flat) thicknesses: vec2<f32>,
+    @location(4) @interpolate(flat) wavy: u32,
+    @location(5) @interpolate(flat) mask_bounds: vec4<f32>,
+    @location(6) @interpolate(flat) mask_radii: vec4<f32>,
+    @location(7) @interpolate(flat) local_mask_bounds: vec4<f32>,
+    @location(8) @interpolate(flat) local_mask_radii: vec4<f32>,
+    @location(9) @interpolate(flat) rotation_scale: vec4<f32>,
+    @location(10) @interpolate(flat) translation: vec2<f32>,
 }
 
 @vertex
@@ -1570,6 +1661,16 @@ fn vs_underline(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) 
         && !transformed
         && !has_rounded_corners(underline.content_mask.corner_radii);
     out.underline_id = instance_id | select(0u, SIMPLE_PRIMITIVE_FLAG, simple);
+    out.bounds = vec4<f32>(underline.bounds.origin, underline.bounds.size);
+    out.thicknesses = vec2<f32>(underline.thickness, underline.wave_thickness);
+    out.wavy = underline.wavy;
+    out.mask_bounds = vec4<f32>(underline.content_mask.bounds.origin, underline.content_mask.bounds.size);
+    out.mask_radii = corners_to_vec4(underline.content_mask.corner_radii);
+    out.local_mask_bounds = vec4<f32>(underline.local_content_mask.bounds.origin, underline.local_content_mask.bounds.size);
+    out.local_mask_radii = corners_to_vec4(underline.local_content_mask.corner_radii);
+    out.rotation_scale = vec4<f32>(underline.transformation.rotation_scale[0],
+        underline.transformation.rotation_scale[1]);
+    out.translation = underline.transformation.translation;
     return out;
 }
 
@@ -1582,7 +1683,15 @@ fn fs_underline(input: UnderlineVarying) -> @location(0) vec4<f32> {
         return blend_color(input.color, input.color.a);
     }
 
-    let underline = load_underline(input.underline_id);
+    var underline: Underline;
+    underline.bounds = Bounds(input.bounds.xy, input.bounds.zw);
+    underline.thickness = input.thicknesses.x;
+    underline.wave_thickness = input.thicknesses.y;
+    underline.wavy = input.wavy;
+    underline.content_mask = unpack_content_mask(input.mask_bounds, input.mask_radii);
+    underline.local_content_mask = unpack_content_mask(input.local_mask_bounds, input.local_mask_radii);
+    underline.transformation = unpack_transformation(input.rotation_scale, input.translation);
+
     // Distances are measured in the underline's own space, where a device pixel spans
     // `1.0 / pixel_scale` units.
     var position = input.position.xy;
@@ -1612,8 +1721,8 @@ fn fs_underline(input: UnderlineVarying) -> @location(0) vec4<f32> {
     let half_thickness = underline.thickness * 0.5;
 
     let st = (position - underline.bounds.origin) / underline.bounds.size.y - vec2<f32>(0.0, 0.5);
-    let frequency = M_PI_F * WAVE_FREQUENCY * underline.thickness / underline.bounds.size.y;
-    let amplitude = (underline.thickness * WAVE_HEIGHT_RATIO) / underline.bounds.size.y;
+    let frequency = M_PI_F * WAVE_FREQUENCY * underline.wave_thickness / underline.bounds.size.y;
+    let amplitude = (underline.wave_thickness * WAVE_HEIGHT_RATIO) / underline.bounds.size.y;
 
     let sine = sin(st.x * frequency) * amplitude;
     let dSine = cos(st.x * frequency) * amplitude * frequency;
@@ -1643,9 +1752,16 @@ struct MonoSpriteVarying {
     @builtin(position) position: vec4<f32>,
     @location(0) tile_position: vec2<f32>,
     @location(1) @interpolate(flat) color: vec4<f32>,
-    @location(2) @interpolate(flat) sprite_id: u32,
+    @location(2) @interpolate(flat) tile_texel_centers: vec4<f32>,
     @location(3) clip_distances: vec4<f32>,
     @location(4) local_clip_distances: vec4<f32>,
+    @location(5) @interpolate(flat) sprite_id: u32,
+    @location(6) @interpolate(flat) mask_bounds: vec4<f32>,
+    @location(7) @interpolate(flat) mask_radii: vec4<f32>,
+    @location(8) @interpolate(flat) local_mask_bounds: vec4<f32>,
+    @location(9) @interpolate(flat) local_mask_radii: vec4<f32>,
+    @location(10) @interpolate(flat) rotation_scale: vec4<f32>,
+    @location(11) @interpolate(flat) translation: vec2<f32>,
 }
 
 @vertex
@@ -1670,12 +1786,38 @@ fn vs_mono_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
         vec4<f32>(1.0),
         has_local_rounded_mask,
     );
+    out.tile_texel_centers = tile_texel_centers(sprite.tile);
+    out.mask_bounds = vec4<f32>(sprite.content_mask.bounds.origin, sprite.content_mask.bounds.size);
+    out.mask_radii = corners_to_vec4(sprite.content_mask.corner_radii);
+    out.local_mask_bounds = vec4<f32>(sprite.local_content_mask.bounds.origin, sprite.local_content_mask.bounds.size);
+    out.local_mask_radii = corners_to_vec4(sprite.local_content_mask.corner_radii);
+    out.rotation_scale = vec4<f32>(sprite.transformation.rotation_scale[0],
+        sprite.transformation.rotation_scale[1]);
+    out.translation = sprite.transformation.translation;
     return out;
+}
+
+fn mono_sprite_mask_alpha(input: MonoSpriteVarying) -> f32 {
+    var mask_alpha = 1.0;
+    if ((input.sprite_id & SIMPLE_PRIMITIVE_FLAG) == 0u) {
+        let content_mask = unpack_content_mask(input.mask_bounds, input.mask_radii);
+        let local_content_mask = unpack_content_mask(input.local_mask_bounds, input.local_mask_radii);
+        let transformation = unpack_transformation(input.rotation_scale, input.translation);
+        mask_alpha = content_mask_alpha(input.position.xy, content_mask);
+        if (is_transformed(transformation)
+            && has_rounded_corners(local_content_mask.corner_radii)) {
+            mask_alpha *= content_mask_alpha_transformed(input.position.xy, local_content_mask, transformation);
+        }
+    }
+    return mask_alpha;
 }
 
 @fragment
 fn fs_mono_sprite(input: MonoSpriteVarying) -> @location(0) vec4<f32> {
-    let sample = textureSample(t_sprite, s_sprite, input.tile_position).r;
+    // A sprite drawn bigger than its tile, or rotated, samples past its outermost texel centers.
+    let tile_position = clamp(
+        input.tile_position, input.tile_texel_centers.xy, input.tile_texel_centers.zw);
+    let sample = textureSample(t_sprite, s_sprite, tile_position).r;
     let alpha_corrected = apply_contrast_and_gamma_correction(sample, input.color.rgb, gamma_params.grayscale_enhanced_contrast, gamma_params.gamma_ratios);
 
     // Alpha clip after using the derivatives.
@@ -1683,15 +1825,7 @@ fn fs_mono_sprite(input: MonoSpriteVarying) -> @location(0) vec4<f32> {
         return vec4<f32>(0.0);
     }
 
-    var mask_alpha = 1.0;
-    if ((input.sprite_id & SIMPLE_PRIMITIVE_FLAG) == 0u) {
-        let sprite = load_mono_sprite(input.sprite_id);
-        mask_alpha = content_mask_alpha(input.position.xy, sprite.content_mask);
-        if (is_transformed(sprite.transformation)
-            && has_rounded_corners(sprite.local_content_mask.corner_radii)) {
-            mask_alpha *= content_mask_alpha_transformed(input.position.xy, sprite.local_content_mask, sprite.transformation);
-        }
-    }
+    let mask_alpha = mono_sprite_mask_alpha(input);
 
     return blend_color(input.color, alpha_corrected * mask_alpha);
 }
@@ -1718,6 +1852,18 @@ struct PolySpriteVarying {
     @location(1) @interpolate(flat) sprite_id: u32,
     @location(2) @interpolate(flat) opacity: f32,
     @location(3) @interpolate(flat) tile_texel_centers: vec4<f32>,
+    // What the fragment stage needs of the instance, so that it doesn't read the
+    // instance again for every pixel: where instances travel in a texture, that is a
+    // dozen texel fetches a pixel, the costliest thing a frame does on a mobile GPU.
+    @location(4) @interpolate(flat) bounds: vec4<f32>,
+    @location(5) @interpolate(flat) corner_radii: vec4<f32>,
+    @location(6) @interpolate(flat) grayscale: u32,
+    @location(7) @interpolate(flat) mask_bounds: vec4<f32>,
+    @location(8) @interpolate(flat) mask_radii: vec4<f32>,
+    @location(9) @interpolate(flat) local_mask_bounds: vec4<f32>,
+    @location(10) @interpolate(flat) local_mask_radii: vec4<f32>,
+    @location(11) @interpolate(flat) rotation_scale: vec4<f32>,
+    @location(12) @interpolate(flat) translation: vec2<f32>,
 }
 
 // The texture coordinates of the centers of a tile's first and last texels. Sampling between
@@ -1752,6 +1898,16 @@ fn vs_poly_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
     out.sprite_id = instance_id | select(0u, SIMPLE_PRIMITIVE_FLAG, simple);
     out.opacity = sprite.opacity;
     out.tile_texel_centers = tile_texel_centers(sprite.tile);
+    out.bounds = vec4<f32>(sprite.bounds.origin, sprite.bounds.size);
+    out.corner_radii = corners_to_vec4(sprite.corner_radii);
+    out.grayscale = sprite.grayscale;
+    out.mask_bounds = vec4<f32>(sprite.content_mask.bounds.origin, sprite.content_mask.bounds.size);
+    out.mask_radii = corners_to_vec4(sprite.content_mask.corner_radii);
+    out.local_mask_bounds = vec4<f32>(sprite.local_content_mask.bounds.origin, sprite.local_content_mask.bounds.size);
+    out.local_mask_radii = corners_to_vec4(sprite.local_content_mask.corner_radii);
+    out.rotation_scale = vec4<f32>(sprite.transformation.rotation_scale[0],
+        sprite.transformation.rotation_scale[1]);
+    out.translation = sprite.transformation.translation;
     return out;
 }
 
@@ -1765,33 +1921,36 @@ fn fs_poly_sprite(input: PolySpriteVarying) -> @location(0) vec4<f32> {
         return blend_color(color, input.opacity);
     }
 
-    let sprite = load_poly_sprite(input.sprite_id);
+    let content_mask = unpack_content_mask(input.mask_bounds, input.mask_radii);
+    let local_content_mask = unpack_content_mask(input.local_mask_bounds, input.local_mask_radii);
+    let transformation = unpack_transformation(input.rotation_scale, input.translation);
 
     // Distances are measured in the sprite's own space, where a device pixel spans
     // `1.0 / pixel_scale` units.
     var position = input.position.xy;
     var pixel_scale = 1.0;
-    var mask_alpha = content_mask_alpha(input.position.xy, sprite.content_mask);
-    if (is_transformed(sprite.transformation)) {
-        if (any(distance_from_clip_rect_impl(position, sprite.content_mask.bounds) < vec4<f32>(0.0))) {
+    var mask_alpha = content_mask_alpha(input.position.xy, content_mask);
+    if (is_transformed(transformation)) {
+        if (any(distance_from_clip_rect_impl(position, content_mask.bounds) < vec4<f32>(0.0))) {
             return vec4<f32>(0.0);
         }
-        position = untransform_position(position, sprite.transformation);
-        pixel_scale = transformation_scale(sprite.transformation);
-        if (has_rounded_corners(sprite.local_content_mask.corner_radii)) {
-            mask_alpha *= content_mask_alpha_transformed(input.position.xy, sprite.local_content_mask, sprite.transformation);
+        position = untransform_position(position, transformation);
+        pixel_scale = transformation_scale(transformation);
+        if (has_rounded_corners(local_content_mask.corner_radii)) {
+            mask_alpha *= content_mask_alpha_transformed(input.position.xy, local_content_mask, transformation);
             if (!(mask_alpha > 0.0)) {
                 return vec4<f32>(0.0);
             }
-        } else if (any(distance_from_clip_rect_impl(position, sprite.local_content_mask.bounds) < vec4<f32>(0.0))) {
+        } else if (any(distance_from_clip_rect_impl(position, local_content_mask.bounds) < vec4<f32>(0.0))) {
             return vec4<f32>(0.0);
         }
     }
 
-    if (sprite.grayscale != 0u) {
+    if (input.grayscale != 0u) {
         color = vec4<f32>(vec3<f32>(dot(color.rgb, GRAYSCALE_FACTORS)), color.a);
     }
-    let distance = quad_sdf(position, sprite.bounds, sprite.corner_radii);
+    let distance = quad_sdf(position, Bounds(input.bounds.xy, input.bounds.zw),
+        vec4_to_corners(input.corner_radii));
     return blend_color(color, input.opacity * saturate(0.5 - distance * pixel_scale) * mask_alpha);
 }
 
