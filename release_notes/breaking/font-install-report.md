@@ -1,0 +1,1 @@
+gpui: `TextSystem::add_fonts` and `PlatformTextSystem::add_fonts` return `Result<AddedFonts>`. Match `Ok(_)` to ignore the report. Custom backends can return `AddedFonts::NotReported`. On Linux, FreeBSD and the web, added faces take precedence over installed families of the same name.
